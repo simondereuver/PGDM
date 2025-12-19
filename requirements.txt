@@ -40,7 +40,7 @@ json5==0.12.1
 jsonpointer==3.0.0
 jsonschema==4.25.1
 jsonschema-specifications==2025.9.1
-juliacall==0.9.26
+juliacall==0.9.28
 juliapkg==0.1.22
 jupyter==1.1.1
 jupyter-console==6.6.3
@@ -81,7 +81,7 @@ pure_eval==0.2.3
 pycparser==2.23
 Pygments==2.19.2
 pyparsing==3.2.5
-pysr==1.5.9
+pysr @ git+https://github.com/MilesCranmer/PySR.git@5c3d3f17811f350ff800f94849bbc048dbe2a504
 python-dateutil==2.9.0.post0
 python-json-logger==4.0.0
 pytz==2025.2
