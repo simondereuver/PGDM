@@ -1,57 +1,119 @@
 """
-Docstring for src.main
+CLI entrypoint for running the PGDM pipeline on a chosen physics task.
+Usage:
+  python -m src.main --task navier_stokes
+  python -m src.main --task heat_conduction
 """
+from __future__ import annotations
 
-import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_squared_error
-from pysr import PySRRegressor
+import argparse
+from pprint import pprint
 
-from src.equations.scalar_equations import make_scalar_dataset
-#from src.equations.ode_systems import make_ode_dataset
-#from src.equations.pde_systems import make_pde_dataset
+from src.pipeline import PipelineConfig, DataGenerationConfig, available_tasks, run_pipeline
+from src.SR.pysr_wrapper import SymbolicRegressionConfig
 
 
-def fit_pysr(X, y, var_names):
-    model = PySRRegressor(
-        niterations=200,
-        binary_operators=["+", "-", "*"],
-        unary_operators=[],
-        model_selection="best",
-        maxsize=12,
-        populations=15,
-        random_state=0,
-        verbosity=0,
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run PGDM pipeline for a physics task")
+
+    # Task selection
+    parser.add_argument("--task", choices=available_tasks(), required=True)
+
+    # Common sim args
+    parser.add_argument("--timesteps", type=int, default=64)
+    parser.add_argument("--grid", type=int, default=64, help="Grid resolution (square)")
+    parser.add_argument("--duration", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=0)
+
+    # Navier–Stokes-only
+    parser.add_argument("--reynolds", type=float, default=200.0)
+    parser.add_argument("--noise-std", type=float, default=0.0)
+
+    # Heat-only
+    parser.add_argument("--rho-cp", type=float, default=1.0)
+    parser.add_argument("--no-source", action="store_true", help="Disable source channel in heat conduction")
+
+    # SR args
+    parser.add_argument("--sr-output-idx", type=int, default=0)
+    parser.add_argument("--sr-test-size", type=float, default=0.2)
+    parser.add_argument("--sr-random-state", type=int, default=0)
+
+    # PySR model args (mapped into cfg.model_kwargs)
+    parser.add_argument("--sr-iterations", type=int, default=200)
+    parser.add_argument("--sr-populations", type=int, default=20)
+    parser.add_argument("--sr-maxsize", type=int, default=16)
+    parser.add_argument("--sr-verbosity", type=int, default=1)
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    grid_shape = (args.grid, args.grid)
+
+    # Build task kwargs (these are forwarded into make_*_sequence)
+    task_kwargs: dict = {
+        "timesteps": args.timesteps,
+        "grid_shape": grid_shape,
+        "duration": args.duration,
+        "seed": args.seed,
+    }
+
+    if args.task == "navier_stokes":
+        task_kwargs.update(
+            {
+                "reynolds": args.reynolds,
+                "noise_std": args.noise_std,
+            }
+        )
+    elif args.task == "heat_conduction":
+        task_kwargs.update(
+            {
+                "rho_cp": args.rho_cp,
+                "include_source_channel": (not args.no_source),
+            }
+        )
+
+    sr_cfg = SymbolicRegressionConfig(
+        output_idx=args.sr_output_idx,
+        test_size=args.sr_test_size,
+        random_state=args.sr_random_state,
+        model_kwargs={
+            "niterations": args.sr_iterations,
+            "populations": args.sr_populations,
+            "maxsize": args.sr_maxsize,
+            "verbosity": args.sr_verbosity,
+        },
     )
-    model.fit(X, y, variable_names=var_names)
-    return model
 
+    pipe_cfg = PipelineConfig(
+        data=DataGenerationConfig(
+            grid_shape=grid_shape,
+            task_kwargs=task_kwargs,
+        ),
+        sr=sr_cfg,
+    )
 
-def run_task(task: str):
-    if task == "scalar":
-        X, y, var_names, y_name = make_scalar_dataset(n=800, k=2.5, noise_std=0.02, seed=0)
-    elif task == "ode":
-        pass
-    elif task == "pde":
-        pass
-        raise ValueError("task must be one of: scalar, ode, pde")
+    result = run_pipeline(args.task, pipe_cfg)
 
-    # Train/test split
-    Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.25, random_state=0)
+    print("\n=== Task ===")
+    print(result.task)
 
-    model = fit_pysr(Xtr, ytr, var_names)
-    yhat = model.predict(Xte)
-    mse = mean_squared_error(yte, yhat)
+    print("\n=== Force-field metadata ===")
+    seq_meta = dict(result.force_field.metadata.get("sequence_metadata", {}))
+    seq_meta.pop("regression_feature_names", None)  # avoid printing huge feature lists
+    pprint(seq_meta)
 
-    # should probably add in information of the known equation
-    print(f"\n=== Task: {task} ===")
-    print(f"Target: {y_name}")
-    print(f"Test MSE: {mse:.6g}")
-    print("\nBest equation PySR found:")
-    print(model.get_best())  # includes equation + complexity + score
+    print("\n=== SR summary ===")
+    if "error" in result.sr_summary:
+        pprint(result.sr_summary)
+        return
+
+    print(f"test_mse = {result.sr_summary['test_mse']}")
+    print("\nBest equation:")
+    pprint(result.sr_summary["best_equation"])
 
 
 if __name__ == "__main__":
-    #["scalar", "ode", "pde"]
-    for task in ["scalar"]:
-        run_task(task)
+    main()
