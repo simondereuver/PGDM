@@ -1,392 +1,583 @@
-"""Spectral Navier-Stokes solver utilities used by the physics pipeline."""
-
+# ns2d_mac_fixed.py
+"""
+2D incompressible Navier Stokes on a MAC (staggered) grid with an obstacle mask.
+"""
 from __future__ import annotations
 
-import os
-from typing import Any, Dict, Tuple
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
 
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+from scipy.ndimage import distance_transform_edt
 
-def poisson_solve(rho: np.ndarray, ksq_inv: np.ndarray) -> np.ndarray:
-    """Solve the Poisson equation ∇²V = rho in Fourier space."""
+@dataclass
+class NSParamsMAC:
+    # Resolution
+    nx: int = 192
+    ny: int = 64
 
-    V_hat = -(np.fft.fftn(rho)) * ksq_inv
-    return np.real(np.fft.ifftn(V_hat))
+    # Domain size
+    lx: float = 4.0
+    ly: float = 1.0
+
+    # Physical parameters
+    rho: float = 1.0
+    mu: float = 1e-3  # dynamic viscosity
+
+    # Time
+    dt: float = 2.5e-3
+    steps: int = 2000
+
+    # Reynolds parameterization (U=u_in_max, L=2R)
+    Re: float | None = None
+
+    obstacle_radius: float = 0.12
+    obstacle_cx: float = 1.0
+    obstacle_cy: float | None = None  # defaults to ly/2
+
+    # Inflow
+    u_in_max: float = 1.0
+    inflow_type: str = "poiseuille"  # "uniform" | "poiseuille" uniform not checked for stability
+
+    # Obstacle mask at centers (ny,nx)
+    obstacle_mask: Optional[np.ndarray] = None
+
+    # Poisson solver
+    poisson_tol: float = 1e-8
+    poisson_maxiter: int = 4000
+    use_factorized_poisson: bool = True
+
+    # Safety checks
+    cfl_safety: float = 0.5
+    raise_on_cfl: bool = False
+
+    save_stride: int = 1       # store every k-th step
+    save_div: bool = False     # almost always False
+
+    def __post_init__(self) -> None:
+        if self.obstacle_cy is None:
+            self.obstacle_cy = 0.5 * float(self.ly)
+
+        if self.Re is not None:
+            if self.Re <= 0:
+                raise ValueError("Re must be positive.")
+            U = float(self.u_in_max)
+            L = 2.0 * float(self.obstacle_radius)  # diameter
+            nu = U * L / float(self.Re)
+            self.mu = float(self.rho) * nu
+
+        if self.nx < 8 or self.ny < 8:
+            raise ValueError("nx, ny are too small.")
+
+######### Grid + obstacle ########
+
+def make_grid(params: NSParamsMAC) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    dx = params.lx / params.nx
+    dy = params.ly / params.ny
+    xc = (np.arange(params.nx) + 0.5) * dx
+    yc = (np.arange(params.ny) + 0.5) * dy
+    return xc.astype(np.float64), yc.astype(np.float64), float(dx), float(dy)
 
 
-def diffusion_solve(v: np.ndarray, dt: float, nu: float, ksq: np.ndarray) -> np.ndarray:
-    """Implicitly solve the diffusion step over dt with viscosity nu."""
-
-    v_hat = (np.fft.fftn(v)) / (1.0 + dt * nu * ksq)
-    return np.real(np.fft.ifftn(v_hat))
-
-
-def grad(v: np.ndarray, kx: np.ndarray, ky: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Return spatial gradient of scalar field v."""
-
-    v_hat = np.fft.fftn(v)
-    dvx = np.real(np.fft.ifftn(1j * kx * v_hat))
-    dvy = np.real(np.fft.ifftn(1j * ky * v_hat))
-    return dvx, dvy
+def inflow_profile(yc: np.ndarray, ly: float, u_in_max: float, kind: str) -> np.ndarray:
+    if kind == "uniform":
+        return np.full_like(yc, u_in_max, dtype=np.float64)
+    if kind == "poiseuille":
+        y = yc
+        return 4.0 * u_in_max * y * (ly - y) / (ly * ly)
+    raise ValueError(f"Unknown inflow_type: {kind}, currently supported: uniform, poiseuille")
 
 
-def div(vx: np.ndarray, vy: np.ndarray, kx: np.ndarray, ky: np.ndarray) -> np.ndarray:
-    """Return divergence of velocity field (vx, vy)."""
+def make_obstacle_mask_circle(xc: np.ndarray, yc: np.ndarray, cx: float, cy: float, r: float) -> np.ndarray:
+    X, Y = np.meshgrid(xc, yc)
+    return ((X - cx) ** 2 + (Y - cy) ** 2) <= (r * r)
 
-    dvx_x = np.real(np.fft.ifftn(1j * kx * np.fft.fftn(vx)))
-    dvy_y = np.real(np.fft.ifftn(1j * ky * np.fft.fftn(vy)))
-    return dvx_x + dvy_y
-
-
-def curl(vx: np.ndarray, vy: np.ndarray, kx: np.ndarray, ky: np.ndarray) -> np.ndarray:
-    """Return scalar curl (vorticity) of the planar velocity field."""
-
-    dvx_y = np.real(np.fft.ifftn(1j * ky * np.fft.fftn(vx)))
-    dvy_x = np.real(np.fft.ifftn(1j * kx * np.fft.fftn(vy)))
-    return dvy_x - dvx_y
-
-
-def apply_dealias(field: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Apply the 2/3 rule dealiasing mask to a field in Fourier space."""
-
-    f_hat = mask * np.fft.fftn(field)
-    return np.real(np.fft.ifftn(f_hat))
-
-
-def simulate_incompressible_flow(
-    *,
-    timesteps: int = 64,
-    grid_size: int = 64,
-    duration: float = 1.0,
-    viscosity: float = 1e-3,
-    forcing_strength: float = 0.0,
-    seed: int | None = None,
-    max_solver_dt: float = 1e-3,
-) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
-    """Integrate 2D incompressible Navier–Stokes using a spectral method.
-
-    Returns
-    -------
-    velocity : np.ndarray
-        Array of shape (T, H, W, 2) containing (u, v) snapshots.
-    pressure : np.ndarray
-        Array of shape (T, H, W) containing pressure snapshots.
-    diagnostics : Dict[str, np.ndarray]
-        Includes vorticity, divergence, and time stamps for downstream use.
+def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     """
-
-    if timesteps < 2:
-        raise ValueError("timesteps must be >= 2 for the integrator to advance")
-
-    rng = np.random.default_rng(seed)
-    N = grid_size
-    frame_dt = duration / float(timesteps - 1)
-    substeps = max(1, int(np.ceil(frame_dt / max_solver_dt)))
-    solver_dt = frame_dt / substeps
-
-    L = 1.0
-    x_lin = np.linspace(0.0, L, num=N, endpoint=False)
-    xx, yy = np.meshgrid(x_lin, x_lin)
-
-    # Vortex-like initial condition with mild noise to break symmetry.
-    vx = -np.sin(2.0 * np.pi * yy)
-    vy = np.sin(4.0 * np.pi * xx)
-
-    klin = 2.0 * np.pi / L * np.arange(-N / 2, N / 2)
-    kx, ky = np.meshgrid(klin, klin)
-    kx = np.fft.ifftshift(kx)
-    ky = np.fft.ifftshift(ky)
-    ksq = kx**2 + ky**2
-    ksq_inv = np.zeros_like(ksq)
-    ksq_inv[ksq > 0] = 1.0 / ksq[ksq > 0]
-
-    kmax = np.max(np.abs(klin))
-    dealias = (np.abs(kx) < (2.0 / 3.0) * kmax) & (np.abs(ky) < (2.0 / 3.0) * kmax)
-
-    velocity = np.zeros((timesteps, N, N, 2), dtype=np.float32)
-    pressure = np.zeros((timesteps, N, N), dtype=np.float32)
-    vort = np.zeros((timesteps, N, N), dtype=np.float32)
-    divergence = np.zeros((timesteps, N, N), dtype=np.float32)
-    times = np.linspace(0.0, duration, num=timesteps, dtype=np.float32)
-
-    P = np.zeros_like(vx)
-
-    for idx in range(timesteps):
-        velocity[idx, :, :, 0] = vx.astype(np.float32)
-        velocity[idx, :, :, 1] = vy.astype(np.float32)
-        pressure[idx] = P.astype(np.float32)
-        vort[idx] = curl(vx, vy, kx, ky).astype(np.float32)
-        divergence[idx] = div(vx, vy, kx, ky).astype(np.float32)
-
-        if idx == timesteps - 1:
-            break
-
-        for _ in range(substeps):
-            dvx_x, dvx_y = grad(vx, kx, ky)
-            dvy_x, dvy_y = grad(vy, kx, ky)
-            rhs_x = -(vx * dvx_x + vy * dvx_y)
-            rhs_y = -(vx * dvy_x + vy * dvy_y)
-
-            if forcing_strength > 0.0:
-                rhs_x += forcing_strength * np.sin(2.0 * np.pi * yy)
-                rhs_y += forcing_strength * np.cos(2.0 * np.pi * xx)
-
-            rhs_x = apply_dealias(rhs_x, dealias)
-            rhs_y = apply_dealias(rhs_y, dealias)
-
-            vx += solver_dt * rhs_x
-            vy += solver_dt * rhs_y
-
-            div_rhs = div(vx, vy, kx, ky)
-            P = poisson_solve(div_rhs / solver_dt, ksq_inv)
-            dPx, dPy = grad(P, kx, ky)
-
-            vx -= solver_dt * dPx
-            vy -= solver_dt * dPy
-
-            vx = diffusion_solve(vx, solver_dt, viscosity, ksq)
-            vy = diffusion_solve(vy, solver_dt, viscosity, ksq)
-
-    diagnostics = {
-        "vorticity": vort,
-        "divergence": divergence,
-        "times": times,
-        "frame_dt": frame_dt,
-        "solver_dt": solver_dt,
-        "substeps_per_frame": substeps,
-        "viscosity": viscosity,
-    }
-    return velocity, pressure, diagnostics
-
-
-def _sequence_from_field(
-    field: np.ndarray,
-    controls: np.ndarray,
-    times: np.ndarray,
-    *,
-    name: str,
-    channel_names: Tuple[str, ...],
-    force_field: np.ndarray | None = None,
-    force_meta: Dict[str, Any] | None = None,
-) -> ObservationSequence:
-    from src.data.types import ObservationSequence
-
-    positions = field.reshape(field.shape[0], -1)
-    velocities = np.gradient(positions, times, axis=0, edge_order=2)
-    accelerations = np.gradient(velocities, times, axis=0, edge_order=2)
-    metadata: Dict[str, Any] = {
-        "name": name,
-        "field_shape": field.shape[1:],
-        "field_channels": field.shape[-1],
-        "channel_names": channel_names,
-        "regression_feature_names": [
-            f"x_{i}" for i in range(positions.shape[1])
-        ]
-        + [f"xdot_{i}" for i in range(positions.shape[1])]
-        + [f"u_{i}" for i in range(controls.shape[1])]
-        + ["t"],
-    }
-    if force_meta:
-        metadata.update(force_meta)
-    return ObservationSequence(
-        positions=positions.astype(np.float32),
-        velocities=velocities.astype(np.float32),
-        accelerations=accelerations.astype(np.float32),
-        controls=controls.astype(np.float32),
-        times=times.astype(np.float32),
-        metadata=metadata,
-        force_field=None if force_field is None else force_field.astype(np.float32),
-    )
-
-
-def make_navier_stokes_sequence(
-    *,
-    timesteps: int = 64,
-    grid_shape: Tuple[int, int] | None = None,
-    duration: float = 1.0,
-    reynolds: float = 200.0,
-    noise_std: float = 0.0,
-    seed: int | None = None,
-) -> ObservationSequence:
-    """Generate an ObservationSequence from the spectral Navier-Stokes solver."""
-
-    if grid_shape is not None and grid_shape[0] != grid_shape[1]:
-        raise ValueError("Navier-Stokes solver requires a square grid")
-    grid_size = grid_shape[0] if grid_shape is not None else 64
-    viscosity = max(1.0 / max(reynolds, 1e-6), 1e-4)
-    velocity, pressure, diagnostics = simulate_incompressible_flow(
-        timesteps=timesteps,
-        grid_size=grid_size,
-        duration=duration,
-        viscosity=viscosity,
-        seed=seed,
-    )
-    field = np.stack([velocity[..., 0], velocity[..., 1], pressure], axis=-1)
-    if noise_std > 0:
-        rng = np.random.default_rng(seed)
-        field += noise_std * rng.standard_normal(field.shape)
-
-    times = diagnostics["times"]
-    derivative_tensors = compute_flow_derivatives(
-        velocity=velocity,
-        pressure=pressure,
-        times=times,
-    )
-    u = velocity[..., 0]
-    v = velocity[..., 1]
-    rho = 1.0
-    mu = viscosity
-    fx = rho * (derivative_tensors["du_dt"] + derivative_tensors["conv_u"]) + derivative_tensors["dp_dx"] - mu * derivative_tensors["lap_u"]
-    fy = rho * (derivative_tensors["dv_dt"] + derivative_tensors["conv_v"]) + derivative_tensors["dp_dy"] - mu * derivative_tensors["lap_v"]
-    force_field = np.stack([fx, fy, pressure], axis=-1)
-
-    kinetic_energy = np.mean(u**2 + v**2, axis=(1, 2))
-    enstrophy = np.mean(diagnostics["vorticity"] ** 2, axis=(1, 2))
-    controls = np.stack([kinetic_energy, enstrophy], axis=1)
-
-    force_meta = {
-        "force_field_channel_names": ("f_x", "f_y", "pressure"),
-        "force_field_vector_indices": (0, 1),
-        "force_field_scalar_indices": (2,),
-        "force_field_type": "navier_stokes_body_force",
-        "solver": "spectral_projection",
-        "viscosity": viscosity,
-    }
-
-    return _sequence_from_field(
-        field=field.astype(np.float32),
-        controls=controls.astype(np.float32),
-        times=times.astype(np.float32),
-        name="navier_stokes",
-        channel_names=("u", "v", "p"),
-        force_field=force_field.astype(np.float32),
-        force_meta=force_meta,
-    )
-
-
-def compute_flow_derivatives(
-    *,
-    velocity: np.ndarray,
-    pressure: np.ndarray,
-    times: np.ndarray,
-    domain_length: float = 1.0,
-) -> Dict[str, np.ndarray]:
-    """Return key derivative tensors for Navier-Stokes diagnostics and SR.
-
-    Parameters
-    ----------
-    velocity: np.ndarray
-        Tensor of shape (T, H, W, 2) with (u, v) components.
-    pressure: np.ndarray
-        Tensor of shape (T, H, W) with scalar pressure snapshots.
-    times: np.ndarray
-        Monotonic array of timestamps used to derive temporal gradients.
-    domain_length: float
-        Physical length of the periodic domain (default 1.0, matching solver).
+    Signed distance field (negative inside obstacle).
+    Uses Euclidean distance transform with anisotropic sampling.
+    mask: True for solid/obstacle.
     """
+    mask = mask.astype(bool)
 
-    if velocity.ndim != 4 or velocity.shape[-1] != 2:
-        raise ValueError("velocity must have shape (T, H, W, 2)")
-    if pressure.shape != velocity.shape[:3]:
-        raise ValueError("pressure must match velocity spatial dimensions")
-    dt = times[1] - times[0] if times.size > 1 else 1.0
-    grid_size = velocity.shape[1]
-    dx = domain_length / grid_size
-    dy = domain_length / grid_size
+    # distance_transform_edt computes distance to the nearest zero
+    # For fluid (~mask): distance to nearest solid cell (where ~mask == 0)
+    dist_out = distance_transform_edt(~mask, sampling=(dy, dx)).astype(np.float64)
 
-    u = velocity[..., 0]
-    v = velocity[..., 1]
-    du_dt = np.gradient(u, dt, axis=0, edge_order=2)
-    dv_dt = np.gradient(v, dt, axis=0, edge_order=2)
-    u_dy = np.gradient(u, dy, axis=1, edge_order=2)
-    u_dx = np.gradient(u, dx, axis=2, edge_order=2)
-    v_dy = np.gradient(v, dy, axis=1, edge_order=2)
-    v_dx = np.gradient(v, dx, axis=2, edge_order=2)
-    conv_u = u * u_dx + v * u_dy
-    conv_v = u * v_dx + v * v_dy
+    # For solid (mask): distance to nearest fluid cell (where mask == 0)
+    dist_in = distance_transform_edt(mask, sampling=(dy, dx)).astype(np.float64)
 
-    dp_dy = np.gradient(pressure, dy, axis=1, edge_order=2)
-    dp_dx = np.gradient(pressure, dx, axis=2, edge_order=2)
-
-    lap_u = np.gradient(u_dx, dx, axis=2, edge_order=2) + np.gradient(u_dy, dy, axis=1, edge_order=2)
-    lap_v = np.gradient(v_dx, dx, axis=2, edge_order=2) + np.gradient(v_dy, dy, axis=1, edge_order=2)
-
-    return {
-        "du_dt": du_dt,
-        "dv_dt": dv_dt,
-        "u_dx": u_dx,
-        "u_dy": u_dy,
-        "v_dx": v_dx,
-        "v_dy": v_dy,
-        "conv_u": conv_u,
-        "conv_v": conv_v,
-        "dp_dx": dp_dx,
-        "dp_dy": dp_dy,
-        "lap_u": lap_u,
-        "lap_v": lap_v,
-    }
+    sdf = dist_out
+    sdf[mask] = -dist_in[mask]
+    return sdf
 
 
-def render_flow_video(
-    vorticity: np.ndarray,
-    *,
-    path: str | None = None,
-    fps: int = 24,
-    cmap: str = "RdBu",
-    show: bool = False,
-) -> None:
-    """Render or display a vorticity animation using matplotlib.
+######## MAC operators ########
 
-    Attempts to use ffmpeg if available, otherwise falls back to pillow.
-    If ``path`` is ``None`` and ``show`` is True, displays the animation instead of saving.
-    Silently skips rendering if matplotlib is missing.
+def faces_to_centers(u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    uc = 0.5 * (u[:, :-1] + u[:, 1:])
+    vc = 0.5 * (v[:-1, :] + v[1:, :])
+    return uc, vc
+
+
+def div_mac(u: np.ndarray, v: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    return (u[:, 1:] - u[:, :-1]) / dx + (v[1:, :] - v[:-1, :]) / dy
+
+
+def grad_phi_to_faces(phi: np.ndarray, dx: float, dy: float, phi_outflow: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
     """
+    Gradient of phi (centers) to faces.
+    BCs:
+      - x=0 (inflow): Neumann -> gx[:,0]=0
+      - x=L (outflow): Dirichlet -> phi boundary = phi_outflow, so gx[:,nx] = (phi_outflow - phi[:,nx-1]) / dx
+      - y walls: Neumann -> gy[0]=gy[ny]=0
+    """
+    ny, nx = phi.shape
+    gx = np.zeros((ny, nx + 1), dtype=np.float64)
+    gy = np.zeros((ny + 1, nx), dtype=np.float64)
 
-    try:
-        import matplotlib.pyplot as plt
-        from matplotlib import animation
-    except ModuleNotFoundError:
-        print("matplotlib is not installed; skipping video render.")
-        return
+    gx[:, 1:nx] = (phi[:, 1:] - phi[:, :-1]) / dx
+    gx[:, 0] = 0.0
+    gx[:, nx] = (phi_outflow - phi[:, nx - 1]) / dx
 
-    if vorticity.ndim != 3:
-        raise ValueError("vorticity must have shape (T, H, W)")
+    gy[1:ny, :] = (phi[1:, :] - phi[:-1, :]) / dy
+    gy[0, :] = 0.0
+    gy[ny, :] = 0.0
+    return gx, gy
 
-    if path is not None:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+def laplace_u(u: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    out = np.zeros_like(u)
+    inv_dx2 = 1.0 / (dx * dx)
+    inv_dy2 = 1.0 / (dy * dy)
 
-    fig, ax = plt.subplots()
-    im = ax.imshow(vorticity[0], cmap=cmap, origin="lower")
-    ax.set_axis_off()
+    out[:, 1:-1] += (u[:, 2:] - 2.0 * u[:, 1:-1] + u[:, :-2]) * inv_dx2
+    out[1:-1, :] += (u[2:, :] - 2.0 * u[1:-1, :] + u[:-2, :]) * inv_dy2
 
-    def animate(i: int):
-        im.set_data(vorticity[i])
-        return (im,)
+    out[0, :] = out[1, :]
+    out[-1, :] = out[-2, :]
+    out[:, 0] = out[:, 1]
+    out[:, -1] = out[:, -2]
+    return out
 
-    ani = animation.FuncAnimation(fig, animate, frames=vorticity.shape[0], blit=True)
-    if path is not None:
-        writer_cls = None
-        if hasattr(animation, "writers") and animation.writers.is_available("ffmpeg"):
-            writer_cls = animation.FFMpegWriter
-        elif hasattr(animation, "writers") and animation.writers.is_available("pillow"):
-            writer_cls = animation.PillowWriter
+def laplace_v(v: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    out = np.zeros_like(v)
+    inv_dx2 = 1.0 / (dx * dx)
+    inv_dy2 = 1.0 / (dy * dy)
 
-        if writer_cls is None:
-            print("No suitable matplotlib writer (ffmpeg/pillow) available; skipping video render.")
-        else:
-            try:
-                ani.save(path, writer=writer_cls(fps=fps))
-                print(f"Saved Navier-Stokes vorticity video to {path}")
-            except Exception as exc:  # pragma: no cover - runtime dependency on writer
-                print(f"Video render failed: {exc}")
+    out[:, 1:-1] += (v[:, 2:] - 2.0 * v[:, 1:-1] + v[:, :-2]) * inv_dx2
+    out[1:-1, :] += (v[2:, :] - 2.0 * v[1:-1, :] + v[:-2, :]) * inv_dy2
 
-    if show and path is None:
-        plt.show()
-    else:
-        plt.close(fig)
+    out[0, :] = out[1, :]
+    out[-1, :] = out[-2, :]
+    out[:, 0] = out[:, 1]
+    out[:, -1] = out[:, -2]
+    return out
+
+######## Semi-Lagrangian advection ########
+
+def sample_bilinear_center(qc: np.ndarray, x: np.ndarray, y: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    ny, nx = qc.shape
+    ix = x / dx - 0.5
+    iy = y / dy - 0.5
+
+    ix0 = np.floor(ix).astype(int)
+    iy0 = np.floor(iy).astype(int)
+    ix1 = ix0 + 1
+    iy1 = iy0 + 1
+
+    ix0 = np.clip(ix0, 0, nx - 1)
+    ix1 = np.clip(ix1, 0, nx - 1)
+    iy0 = np.clip(iy0, 0, ny - 1)
+    iy1 = np.clip(iy1, 0, ny - 1)
+
+    sx = ix - ix0
+    sy = iy - iy0
+
+    q00 = qc[iy0, ix0]
+    q10 = qc[iy0, ix1]
+    q01 = qc[iy1, ix0]
+    q11 = qc[iy1, ix1]
+
+    return (1.0 - sx) * (1.0 - sy) * q00 + sx * (1.0 - sy) * q10 + (1.0 - sx) * sy * q01 + sx * sy * q11
 
 
-if __name__ == "__main__":
-    # Quick preview: run a short simulation and show vorticity animation.
-    _, _, diagnostics = simulate_incompressible_flow(timesteps=80, grid_size=128, duration=1.0, viscosity=1e-3)
-    render_flow_video(diagnostics["vorticity"], path=None, fps=24, show=True)
+def advect_velocity_semilag(
+    u: np.ndarray,
+    v: np.ndarray,
+    dx: float,
+    dy: float,
+    dt: float,
+    mask_c: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    uc, vc = faces_to_centers(u, v)
+    ny, nx = uc.shape
+
+    if mask_c is not None:
+        uc = uc.copy()
+        vc = vc.copy()
+        uc[mask_c] = 0.0
+        vc[mask_c] = 0.0
+
+    xs = (np.arange(nx) + 0.5) * dx
+    ys = (np.arange(ny) + 0.5) * dy
+    X, Y = np.meshgrid(xs, ys)
+
+    Xb = X - dt * uc
+    Yb = Y - dt * vc
+    Xb = np.clip(Xb, 0.5 * dx, (nx - 0.5) * dx)
+    Yb = np.clip(Yb, 0.5 * dy, (ny - 0.5) * dy)
+
+    uc_new = sample_bilinear_center(uc, Xb, Yb, dx, dy)
+    vc_new = sample_bilinear_center(vc, Xb, Yb, dx, dy)
+
+    if mask_c is not None:
+        ix = np.clip((Xb / dx - 0.5).astype(int), 0, nx - 1)
+        iy = np.clip((Yb / dy - 0.5).astype(int), 0, ny - 1)
+        solid = mask_c[iy, ix]
+        if np.any(solid):
+            uc_new = uc_new.copy()
+            vc_new = vc_new.copy()
+            uc_new[solid] = 0.0
+            vc_new[solid] = 0.0
+
+    u_new = np.zeros_like(u)
+    v_new = np.zeros_like(v)
+
+    u_new[:, 1:-1] = 0.5 * (uc_new[:, :-1] + uc_new[:, 1:])
+    u_new[:, 0] = uc_new[:, 0]
+    u_new[:, -1] = uc_new[:, -1]
+
+    v_new[1:-1, :] = 0.5 * (vc_new[:-1, :] + vc_new[1:, :])
+    v_new[0, :] = vc_new[0, :]
+    v_new[-1, :] = vc_new[-1, :]
+
+    return u_new, v_new
+
+def apply_inflow_and_wall_bcs(u: np.ndarray, v: np.ndarray, params: NSParamsMAC, yc: np.ndarray) -> None:
+    """
+    Velocity Boundary Conditionss:
+      - walls: no-slip (v=0 at y boundaries; u forced near walls)
+      - inflow: u[:,0]=profile, v[:,0]=0 (first interior v column)
+      - outflow: no explicit velocity BC (projection controls flux via phi Dirichlet)
+    """
+    prof = inflow_profile(yc, params.ly, params.u_in_max, params.inflow_type)
+    u[:, 0] = prof
+    v[:, 0] = 0.0
+
+    # walls, applied after inflow so uniform inflow does not violate no-slip at the corners
+    u[0, :] = 0.0
+    u[-1, :] = 0.0
+    v[0, :] = 0.0
+    v[-1, :] = 0.0
+
+def enforce_obstacle_faces(
+    u: np.ndarray,
+    v: np.ndarray,
+    mask_c: np.ndarray,
+    *,
+    return_masks: bool = False,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Clamp face velocities inside solids, optionally return solid face masks.
+
+    solid_u: (ny, nx+1) faces adjacent to solid center cells
+    solid_v: (ny+1, nx) faces adjacent to solid center cells
+    """
+    ny, nx = mask_c.shape
+
+    solid_u = np.zeros((ny, nx + 1), dtype=bool)
+    solid_u[:, 1:nx] = mask_c[:, :-1] | mask_c[:, 1:]
+    solid_u[:, 0] = mask_c[:, 0]
+    solid_u[:, nx] = mask_c[:, nx - 1]
+    u[solid_u] = 0.0
+
+    solid_v = np.zeros((ny + 1, nx), dtype=bool)
+    solid_v[1:ny, :] = mask_c[:-1, :] | mask_c[1:, :]
+    solid_v[0, :] = mask_c[0, :]
+    solid_v[ny, :] = mask_c[ny - 1, :]
+    v[solid_v] = 0.0
+
+    if return_masks:
+        return solid_u, solid_v
+    return None
+
+def poisson_matrix_init(
+    nx: int,
+    ny: int,
+    dx: float,
+    dy: float,
+    mask_c: np.ndarray,
+) -> sp.csr_matrix:
+    """Build A ≈ (-∇²) on centers with mixed domain BCs and solid obstacle masking.
+
+    Domain BCs:
+      - Neumann on x=0, y=0, y=Ly
+      - Dirichlet phi=0 on x=L (outflow)
+
+    Obstacle handling:
+      - For solid cells: phi is pinned to 0.
+      - For fluid cells: couplings across faces adjacent to solids are removed (Neumann at obstacle).
+
+    This makes the Poisson solve consistent with a correction that only updates non-solid faces (not obstacles nor walls).
+    """
+    if mask_c.shape != (ny, nx):
+        raise ValueError("mask_c must have shape (ny, nx)")
+
+    n = nx * ny
+    inv_dx2 = 1.0 / (dx * dx)
+    inv_dy2 = 1.0 / (dy * dy)
+
+    rows: list[int] = []
+    cols: list[int] = []
+    data: list[float] = []
+
+    def idx(j: int, i: int) -> int:
+        return j * nx + i
+
+    for j in range(ny):
+        for i in range(nx):
+            k = idx(j, i)
+            
+            if bool(mask_c[j, i]):
+                # Pin phi inside solids.
+                rows.append(k); cols.append(k); data.append(1.0)
+                continue
+
+            diag = 0.0
+
+            # left: Neumann
+            if i > 0 and (not bool(mask_c[j, i - 1])):
+                rows.append(k); cols.append(idx(j, i - 1)); data.append(-inv_dx2)
+                diag += inv_dx2
+
+            # right: Dirichlet at outflow when i==nx-1
+            if i < nx - 1:
+                if not bool(mask_c[j, i + 1]):
+                    rows.append(k); cols.append(idx(j, i + 1)); data.append(-inv_dx2)
+                    diag += inv_dx2
+                # else: obstacle Neumann -> no coupling
+            else:
+                diag += inv_dx2
+
+            # bottom: Neumann
+            if j > 0 and (not bool(mask_c[j - 1, i])):
+                rows.append(k); cols.append(idx(j - 1, i)); data.append(-inv_dy2)
+                diag += inv_dy2
+
+            # top: Neumann
+            if j < ny - 1 and (not bool(mask_c[j + 1, i])):
+                rows.append(k); cols.append(idx(j + 1, i)); data.append(-inv_dy2)
+                diag += inv_dy2
+
+            rows.append(k); cols.append(k); data.append(diag)
+
+    return sp.csr_matrix((data, (rows, cols)), shape=(n, n))
+
+
+def solve_poisson(
+    A: sp.csr_matrix,
+    rhs: np.ndarray,
+    factor: Optional[object],
+    tol: float,
+    maxiter: int,
+) -> np.ndarray:
+    ny, nx = rhs.shape
+    b = rhs.reshape(-1).astype(np.float64)
+
+    if factor is not None:
+        phi_flat = factor(b)
+        return np.asarray(phi_flat, dtype=np.float64).reshape(ny, nx)
+
+    phi_flat, info = spla.cg(A, b, rtol=tol, atol=0.0, maxiter=maxiter)
+
+    if info != 0:
+        pass
+    return phi_flat.reshape(ny, nx)
+
+def simulation_step(
+    u: np.ndarray,
+    v: np.ndarray,
+    p: np.ndarray,
+    params: NSParamsMAC,
+    dx: float,
+    dy: float,
+    yc: np.ndarray,
+    A: sp.csr_matrix,
+    A_factor: Optional[object],
+    mask_c: np.ndarray,
+    external_force: Optional[np.ndarray] = None,  # (ny,nx,2) at centers
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    apply_inflow_and_wall_bcs(u, v, params, yc)
+    enforce_obstacle_faces(u, v, mask_c)
+
+    # CFL sanity
+    uc0, vc0 = faces_to_centers(u, v)
+    umax = float(np.max(np.abs(uc0))) + 1e-12
+    vmax = float(np.max(np.abs(vc0))) + 1e-12
+    dt_cfl = params.cfl_safety * min(dx / umax, dy / vmax)
+    if params.dt > dt_cfl and params.raise_on_cfl:
+        raise ValueError(f"dt={params.dt:g} violates CFL ~ {dt_cfl:g}")
+
+    # Advection
+    u_adv, v_adv = advect_velocity_semilag(u, v, dx, dy, params.dt, mask_c=mask_c)
+
+    apply_inflow_and_wall_bcs(u_adv, v_adv, params, yc)
+    enforce_obstacle_faces(u_adv, v_adv, mask_c)
+
+    # Diffusion (explicit)
+    nu = params.mu / params.rho
+    u_diff = nu * laplace_u(u_adv, dx, dy)
+    v_diff = nu * laplace_v(v_adv, dx, dy)
+
+    # External force at centers -> faces
+    fx_u = np.zeros_like(u_adv)
+    fy_v = np.zeros_like(v_adv)
+    if external_force is not None:
+        fx_c = (external_force[..., 0] / params.rho).astype(np.float64)
+        fy_c = (external_force[..., 1] / params.rho).astype(np.float64)
+
+        fx_u[:, 1:-1] = 0.5 * (fx_c[:, :-1] + fx_c[:, 1:])
+        fx_u[:, 0] = fx_c[:, 0]
+        fx_u[:, -1] = fx_c[:, -1]
+
+        fy_v[1:-1, :] = 0.5 * (fy_c[:-1, :] + fy_c[1:, :])
+        fy_v[0, :] = fy_c[0, :]
+        fy_v[-1, :] = fy_c[-1, :]
+
+    # Tentative velocity
+    u_star = u_adv + params.dt * (u_diff + fx_u)
+    v_star = v_adv + params.dt * (v_diff + fy_v)
+
+    apply_inflow_and_wall_bcs(u_star, v_star, params, yc)
+    solid_u, solid_v = enforce_obstacle_faces(u_star, v_star, mask_c, return_masks=True)
+
+    fixed_u = np.zeros_like(u_star, dtype=bool)
+    fixed_v = np.zeros_like(v_star, dtype=bool)
+    fixed_u[:, 0] = True
+    fixed_u[0, :] = True
+    fixed_u[-1, :] = True
+    fixed_v[:, 0] = True
+    fixed_v[0, :] = True
+    fixed_v[-1, :] = True
+
+    div_star = div_mac(u_star, v_star, dx, dy).astype(np.float64)
+    div_star = div_star.copy()
+    div_star[mask_c] = 0.0
+
+    # Projection
+    rhs_lap = (params.rho / params.dt) * div_star  # ∇² phi = rhs_lap
+    phi = solve_poisson(A, -rhs_lap, A_factor, params.poisson_tol, params.poisson_maxiter)  # A ≈ (-∇²)
+
+    gpx, gpy = grad_phi_to_faces(phi, dx, dy, phi_outflow=0.0)
+    # Obstacle/BC-consistent correction: only update faces that won't be overwritten
+    u_new = u_star.copy()
+    v_new = v_star.copy()
+    upd_u = ~(solid_u | fixed_u)
+    upd_v = ~(solid_v | fixed_v)
+    scale = params.dt / params.rho
+    u_new[upd_u] -= scale * gpx[upd_u]
+    v_new[upd_v] -= scale * gpy[upd_v]
+
+    # Apply BCs after correction
+    apply_inflow_and_wall_bcs(u_new, v_new, params, yc)
+
+    p_new = p + phi
+    return u_new, v_new, p_new
+
+
+def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
+    xc, yc, dx, dy = make_grid(params)
+    ny, nx = params.ny, params.nx
+
+    # Initialize with a fully-developed inflow (u constant in x) to avoid a sharp inlet step at t=0
+    # that otherwise causes large divergence spikes in the first few steps.
+    prof0 = inflow_profile(yc, params.ly, params.u_in_max, params.inflow_type)
+    u = np.broadcast_to(prof0[:, None], (ny, nx + 1)).astype(np.float64).copy()
+    v = np.zeros((ny + 1, nx), dtype=np.float64)
+    p = np.zeros((ny, nx), dtype=np.float64)
+
+    if params.obstacle_mask is None:
+        params.obstacle_mask = make_obstacle_mask_circle(
+            xc, yc, cx=float(params.obstacle_cx), cy=float(params.obstacle_cy), r=float(params.obstacle_radius)
+        )
+    mask_c = params.obstacle_mask.astype(bool)
+    sdf = sdf_from_mask(mask_c, dx, dy)
+
+    # Poisson operator with outflow Dirichlet + obstacle masking (Neumann at obstacle)
+    A = poisson_matrix_init(nx, ny, dx, dy, mask_c)
+
+    A_factor = None
+    if params.use_factorized_poisson:
+        try:
+            A_factor = spla.factorized(A.tocsc())
+        except Exception:
+            A_factor = None
+
+    stride = max(1, int(params.save_stride))
+    n_save = (params.steps + stride - 1) // stride
+
+    Uc = np.zeros((n_save, ny, nx, 2), dtype=np.float32)
+    Pc = np.zeros((n_save, ny, nx), dtype=np.float32)
+    Div = np.zeros((n_save, ny, nx), dtype=np.float32) if params.save_div else None
+
+    save_idx = 0
+
+    for t in range(params.steps):
+        u, v, p = simulation_step(
+            u,
+            v,
+            p,
+            params,
+            dx,
+            dy,
+            yc,
+            A,
+            A_factor,
+            mask_c,
+            external_force=None,
+        )
+
+        if (t % stride) == 0:
+            uc, vc = faces_to_centers(u, v)
+            Uc[save_idx, ..., 0] = uc.astype(np.float32)
+            Uc[save_idx, ..., 1] = vc.astype(np.float32)
+            Pc[save_idx] = p.astype(np.float32)
+
+            if params.save_div:
+                d = div_mac(u, v, dx, dy).astype(np.float32)
+                d[mask_c] = 0.0
+                Div[save_idx] = d
+
+            save_idx += 1
+
+    # Flux diagnostics at the end
+    inflow_flux = float(np.sum(u[:, 0]) * dy)
+    outflow_flux = float(np.sum(u[:, -1]) * dy)
+
+    # Obstacle-centric coords
+    cx = float(params.obstacle_cx)
+    cy = float(params.obstacle_cy)
+    x_rel = (xc - cx).astype(np.float32)
+    y_rel = (yc - cy).astype(np.float32)
+
+    out: Dict[str, np.ndarray] = {
+        "x": x_rel,
+        "y": y_rel,
+        "x_abs": xc.astype(np.float32),
+        "y_abs": yc.astype(np.float32),
+        "dx": np.float32(dx),
+        "dy": np.float32(dy),
+        "dt": np.float32(params.dt),
+        "rho": np.float32(params.rho),
+        "mu": np.float32(params.mu),
+        "u": Uc,
+        "p": Pc,
+        "div": Div,
+        "mask": mask_c.astype(np.uint8),
+        "sdf": sdf.astype(np.float32),
+        "obstacle_center": np.array([cx, cy], dtype=np.float32),
+        "flux_end": np.array([inflow_flux, outflow_flux], dtype=np.float64),
+    }
+        
+    return out
