@@ -44,3 +44,5 @@ for epoch in range(EPOCHS):
 
     print(f"Epoch {epoch}: loss = {epoch_loss / (N // BATCH_SIZE):.4f}")
 
+###### Save Model ######
+#torch.save(vae, "path.pt")
