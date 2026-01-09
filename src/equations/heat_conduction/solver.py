@@ -23,7 +23,7 @@ def generate_heat_conduction_data(params_list, time_steps = 100)-> np.ndarray:
     :param params_list: Contains a list of parameters the user wants to generate by
     :param time_steps: Contains the sequence length
 
-    :return final_data: a numpy array of shape (B,S,H,W,C) where C contains
+    :return final_data: a numpy array of shape (B,S,C,H,W) where C contains
     """
     data_list = []
     for params in params_list:
@@ -100,9 +100,4 @@ def generate_heat_conduction_data(params_list, time_steps = 100)-> np.ndarray:
             grid[:] = T_new
         data_list.append(data)
     final_data = np.stack(data_list, axis=0)
-    final_data.reshape((final_data.shape[0],
-                        final_data.shape[1],
-                        final_data.shape[3], 
-                        final_data.shape[4],
-                        final_data.shape[2]))
     return final_data
