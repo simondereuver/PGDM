@@ -603,7 +603,7 @@ def make_heat_conduction_sequence(
 
 
 if __name__ == "__main__":
-    seq = make_heat_conduction_sequence(timesteps=80, grid_shape=(96, 96), duration=1.0, seed=0)
+    seq = make_heat_conduction_sequence(timesteps=800, grid_shape=(96, 96), duration=1.0, seed=0)
     ff = seq.force_field
     if ff is None:
         raise RuntimeError("force_field missing")
