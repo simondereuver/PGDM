@@ -12,6 +12,7 @@ import scipy.sparse.linalg as spla
 from scipy.ndimage import distance_transform_edt
 
 from .params import NSParamsMAC
+from .obstacles import obstacle_factory
 
 ######### Grid + obstacle ########
 
@@ -22,7 +23,6 @@ def make_grid(params: NSParamsMAC) -> Tuple[np.ndarray, np.ndarray, float, float
     yc = (np.arange(params.ny) + 0.5) * dy
     return xc.astype(np.float64), yc.astype(np.float64), float(dx), float(dy)
 
-
 def inflow_profile(yc: np.ndarray, ly: float, u_in_max: float, kind: str) -> np.ndarray:
     if kind == "uniform":
         return np.full_like(yc, u_in_max, dtype=np.float64)
@@ -30,12 +30,6 @@ def inflow_profile(yc: np.ndarray, ly: float, u_in_max: float, kind: str) -> np.
         y = yc
         return 4.0 * u_in_max * y * (ly - y) / (ly * ly)
     raise ValueError(f"Unknown inflow_type: {kind}, currently supported: uniform, poiseuille")
-
-
-def make_obstacle_mask_circle(xc: np.ndarray, yc: np.ndarray, cx: float, cy: float, r: float) -> np.ndarray:
-    # TODO: Rework to support more obstacle shapes.
-    X, Y = np.meshgrid(xc, yc)
-    return ((X - cx) ** 2 + (Y - cy) ** 2) <= (r * r)
 
 def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     """
@@ -55,7 +49,6 @@ def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     sdf = dist_out
     sdf[mask] = -dist_in[mask]
     return sdf
-
 
 ######## MAC operators ########
 
@@ -142,7 +135,6 @@ def sample_bilinear_center(qc: np.ndarray, x: np.ndarray, y: np.ndarray, dx: flo
     q11 = qc[iy1, ix1]
 
     return (1.0 - sx) * (1.0 - sy) * q00 + sx * (1.0 - sy) * q10 + (1.0 - sx) * sy * q01 + sx * sy * q11
-
 
 def advect_velocity_semilag(
     u: np.ndarray,
@@ -315,7 +307,6 @@ def poisson_matrix_init(
 
     return sp.csr_matrix((data, (rows, cols)), shape=(n, n))
 
-
 def solve_poisson(
     A: sp.csr_matrix,
     rhs: np.ndarray,
@@ -426,7 +417,6 @@ def simulation_step(
     p_new = p + phi
     return u_new, v_new, p_new
 
-
 def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
     xc, yc, dx, dy = make_grid(params)
     ny, nx = params.ny, params.nx
@@ -439,9 +429,7 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
     p = np.zeros((ny, nx), dtype=np.float64)
 
     if params.obstacle_mask is None:
-        params.obstacle_mask = make_obstacle_mask_circle(
-            xc, yc, cx=float(params.obstacle_cx), cy=float(params.obstacle_cy), r=float(params.obstacle_radius)
-        )
+        params.obstacle_mask = obstacle_factory(params, xc, yc)
     mask_c = params.obstacle_mask.astype(bool)
     sdf = sdf_from_mask(mask_c, dx, dy)
 
@@ -502,6 +490,10 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
     x_rel = (xc - cx).astype(np.float32)
     y_rel = (yc - cy).astype(np.float32)
 
+    stride = max(1, int(params.save_stride))
+    dt_base = float(params.dt)
+    dt_frame = dt_base * stride
+
     out: Dict[str, np.ndarray] = {
         "x": x_rel,
         "y": y_rel,
@@ -509,7 +501,9 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
         "y_abs": yc.astype(np.float32),
         "dx": np.float32(dx),
         "dy": np.float32(dy),
-        "dt": np.float32(params.dt),
+        "dt_base": np.float32(dt_base),
+        "dt_frame": np.float32(dt_frame),
+        "save_stride": np.int32(stride),
         "rho": np.float32(params.rho),
         "mu": np.float32(params.mu),
         "u": Uc,

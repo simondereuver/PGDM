@@ -5,13 +5,12 @@ from typing import Dict
 
 import numpy as np
 
-from ..equations.navier_stokes import advect_velocity_semilag, faces_to_centers, laplace_u, laplace_v
+from .solver import advect_velocity_semilag, faces_to_centers, laplace_u, laplace_v
 
 @dataclass
 class ForceFieldParams:
     rho: float = 1.0
     mu: float = 1e-3
-    dt: float = 2.5e-3
     obstacle_dilate_iters: int = 1
 
 def dilate_mask(mask: np.ndarray, iters: int = 2) -> np.ndarray:
@@ -27,7 +26,7 @@ def dilate_mask(mask: np.ndarray, iters: int = 2) -> np.ndarray:
     return m
 
 def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams) -> np.ndarray:
-    required = {"u", "p", "dx", "dy", "dt", "rho", "mu", "mask"}
+    required = {"u", "p", "dx", "dy", "dt_frame", "rho", "mu", "mask"}
     missing = [k for k in required if k not in sim]
     if missing:
         raise ValueError(f"sim missing required keys: {missing}")
@@ -37,12 +36,12 @@ def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams) -> np.
     mask_c = np.asarray(sim["mask"], dtype=bool)
     dx = float(sim["dx"])
     dy = float(sim["dy"])
-    dt = float(sim["dt"])
+    dt = float(sim["dt_frame"])
     rho_sim = float(sim["rho"])
     mu_sim = float(sim["mu"])
 
     if dt <= 0:
-        raise ValueError("sim['dt'] must be positive.")
+        raise ValueError("sim['dt_frame'] must be positive.")
     if U.ndim != 4 or U.shape[-1] != 2:
         raise ValueError("sim['u'] must have shape (T, ny, nx, 2).")
     if P.ndim != 3:
