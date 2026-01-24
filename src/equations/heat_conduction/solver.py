@@ -1,8 +1,5 @@
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
 import copy
-import pandas as pd
 """
 x - temp of all cells
 x. - q of all cells
@@ -26,6 +23,7 @@ def generate_heat_conduction_data(params_list, time_steps = 100)-> np.ndarray:
     :return final_data: a numpy array of shape (B,S,C,H,W) where C contains
     """
     data_list = []
+    u_list = []
     for params in params_list:
         Nx, Ny = params["Nx"], params["Ny"]
         dx = params["dx"]
@@ -41,9 +39,11 @@ def generate_heat_conduction_data(params_list, time_steps = 100)-> np.ndarray:
         cx = int(cx)
         cy = int(cy)
         dt = params["dt"]
+        k = params["k"]
         source_continuous = params["source_continuous"]
-
+        u = [k, dx, dt]
         source_applied = False
+        u_list.append(u)
         for m in range(time_steps):
             T_new = grid.copy()
 
@@ -100,4 +100,5 @@ def generate_heat_conduction_data(params_list, time_steps = 100)-> np.ndarray:
             grid[:] = T_new
         data_list.append(data)
     final_data = np.stack(data_list, axis=0)
-    return final_data
+    final_u = np.stack(u_list, axis=0)
+    return final_data, final_u

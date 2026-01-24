@@ -2,24 +2,27 @@ import numpy as np
 import copy
 from src.equations.heat_conduction.solver import generate_heat_conduction_data
 from src.equations.heat_conduction.animate import animate_batch_data
-def sample_simulation_params(Nx, Ny, dx=1, seed=42, num_params = 10):
-    assert Nx > 0
-    assert Ny > 0
+def sample_simulation_params(Nx, Ny, dx=1.0, seed=42, num_params=10):
+    assert Nx > 0 and Ny > 0
     params_list = []
-    for i in num_params:
+    for i in range(num_params):
+        np.random.seed(seed + i)
+
         params = {}
-        np.random.seed = seed+i
+        params["Nx"] = Nx
+        params["Ny"] = Ny
+        params["dx"] = dx
 
         params["init_heat"] = np.random.uniform(100, 3000)
-        params["source_continuous"] = np.random.rand() < 0.5
+        params["source_continuous"] = (np.random.rand() < 0.5)
 
         params["source_pos"] = (
             np.random.randint(Nx // 4, 3 * Nx // 4),
-            np.random.randint(Ny // 4, 3 * Ny // 4)
+            np.random.randint(Ny // 4, 3 * Ny // 4),
         )
 
         base_k = np.random.uniform(5.0, 50.0)
-        k = np.ones((Nx, Ny)) * base_k
+        k = np.ones((Nx, Ny), dtype=np.float32) * base_k
 
         if np.random.rand() < 0.7:
             x0 = np.random.randint(10, Nx - 20)
@@ -28,14 +31,15 @@ def sample_simulation_params(Nx, Ny, dx=1, seed=42, num_params = 10):
             h = np.random.randint(5, 25)
             k[x0:x0+w, y0:y0+h] *= np.random.uniform(0.2, 3.0)
 
-        params["k"] = k
-        base_temp = np.random.randint(0, 50)
-        temp = np.ones((Nx, Ny)) * base_temp
+        params["k"] = k.astype(np.float32)
 
+        base_temp = np.random.randint(0, 50)
+        temp = np.ones((Nx, Ny), dtype=np.float32) * base_temp
         params["temp"] = temp
 
-        k_max = k.max()
+        k_max = float(k.max())
         params["dt"] = 0.8 * (dx**2 / (8 * k_max))
+
         params_list.append(params)
 
     return params_list
