@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
 from src.data.converters import convert_from_force_field, convert_to_force_field
-from src.data.generate_dataset import generate_sequence, list_available_tasks
+#from src.data.generate_dataset import generate_sequence, list_available_tasks
 from src.data.types import ForceFieldVideo, ObservationSequence
 from src.SR.pysr_wrapper import SymbolicRegressionConfig, run_symbolic_regression
 
@@ -62,7 +62,8 @@ def run_pipeline(task: str, config: PipelineConfig) -> PipelineResult:
         sr_summary=sr_summary,
     )
 
-
+def list_available_tasks() ->list[str]:
+    return ["heat", "electricity", "fluid", "all"]
 def available_tasks() -> list[str]:
     """Expose available dataset names for CLI/notebooks."""
 
