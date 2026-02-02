@@ -81,6 +81,7 @@ def training_loop(loader      : DataLoader,
             optimizer.step()
 
 # Sampling function
+# TODO: add intermediate steps (scarce datapoints, add intermediate outputs to enrich a sequence)
 @torch.no_grad()
 def samples(model      : nn.Module,
             sigmas     : torch.FloatTensor,

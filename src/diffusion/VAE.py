@@ -65,8 +65,6 @@ class Decoder3D(nn.Module):
             ch = out_ch_i
 
         layers.append(nn.Conv3d(ch, out_ch, kernel_size=3, padding=1))
-        # IMPORTANT: no Tanh here because your normalized values are not in [-1,1]
-        # and diffusion prefers unbounded-ish latents.
         self.deconv = nn.Sequential(*layers)
 
     def forward(self, z):
