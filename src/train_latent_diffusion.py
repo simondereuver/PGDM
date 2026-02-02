@@ -1,0 +1,133 @@
+import os
+import numpy as np
+import torch
+from accelerate import Accelerator
+
+from src.data.latent_diffusion_data import load_or_generate_heat_flux, create_flux_dataloader
+from src.diffusion.VAE import VAE3D
+from src.diffusion.model_unet import Unet
+from src.diffusion.diffusion import training_loop, ScheduleLogLinear
+from src.diffusion.embeddings import SigmaEmbedderSinCos
+
+
+def main():
+    # Data config
+    H = W = 128
+    T = 32
+    B = 4096
+    train_B = 4096
+
+    # MUST match VAE training
+    CLIP = 10.0
+
+    raw_flux, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
+
+    # Subset, depending on how many samples we want to train on
+    raw_flux = raw_flux[:train_B]
+    params_list = params_list[:train_B]
+
+    vae_ckpt = "runpod/vae3d_heat_flux_lat64.pt"
+    assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
+    ckpt = torch.load(vae_ckpt, map_location="cpu")
+    flux_scale = float(ckpt["flux_scale"])
+    flux_scale_mode = ckpt.get("flux_scale_mode", "std")
+    print(f"[VAE ckpt] flux_scale={flux_scale:.6e} mode={flux_scale_mode} clip={CLIP}")
+
+    # Quick sanity check
+    #print(f"[Flux] raw min/max/std: {raw_flux.min():.3e} {raw_flux.max():.3e} {raw_flux.std():.3e}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
+    vae.load_state_dict(ckpt["state_dict"])
+    vae.eval()
+    for p in vae.parameters():
+        p.requires_grad_(False)
+
+    # Dataset / Loader
+    batch_size = 8
+    num_workers = 2
+
+    ds, dl = create_flux_dataloader(
+        raw_flux=raw_flux,
+        params_list=params_list,
+        flux_scale=flux_scale,
+        clip=CLIP,
+        T=T,
+        H=H,
+        W=W,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        shuffle=True,
+    )
+
+    # UNet on latents
+    H_lat = H // 4  # because VAE downsamples 2 times (stride 2 each): 128 -> 64 -> 32
+    temb_ch = 512
+    sig_embed = SigmaEmbedderSinCos(temb_ch)
+
+    model = Unet(
+        in_dim=H_lat,
+        in_ch=64,
+        out_ch=64,
+        seq_len=T,
+        temb_ch=temb_ch,
+        sig_embed=sig_embed,
+        channels=[64, 128, 256, 256],
+        attn_resolutions=[16, 8],
+        num_res_blocks=2,
+        dropout=0.1,
+        cond_map_channels=3,
+    ).to(device)
+
+    schedule = ScheduleLogLinear(N=1000, sigma_min=0.02, sigma_max=10.0)
+
+    # Preprocess: encode x0 -> mu latents (on the fly, per batch)
+    def preprocess_batch(batch, device_):
+        x0_flux_norm, cond = batch
+        x0_flux_norm = x0_flux_norm.to(device_, non_blocking=True)
+
+        if isinstance(cond, dict):
+            cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
+
+        with torch.no_grad():
+            mu, _logvar = vae.encoder(x0_flux_norm)  # (B,64,T,32,32)
+        return mu, cond
+
+    # Training loop
+    accelerator = accelerator or Accelerator(
+        mixed_precision='fp16',
+        gradient_accumulation_steps=1,
+    )
+
+    epochs = 120
+    loop = training_loop(
+        loader=dl,
+        model=model,
+        schedule=schedule,
+        epochs=epochs,
+        lr=1e-4,
+        grad_accum_steps=2,
+        clip_grad_norm=1.0,
+        preprocess_batch=preprocess_batch,
+        accelerator=accelerator,
+    )
+
+    for _step, _st in enumerate(loop, start=1):
+        pass
+
+    os.makedirs("checkpoints", exist_ok=True)
+    ckpt_out = "checkpoints/unet3d_latent_lat64_4060.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "flux_scale": float(flux_scale),
+            "flux_scale_mode": flux_scale_mode,
+            "vae_ckpt": vae_ckpt,
+            "clip": float(CLIP),
+        },
+        ckpt_out,
+    )
+    print("Saved:", ckpt_out)
+
+if __name__ == "__main__":
+    main()
