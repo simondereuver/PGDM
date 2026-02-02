@@ -1,23 +1,20 @@
 """
-train_vae_fast.py — fixed AMP/autocast + safer DataLoader + correct loss tracking.
+train_vae.py with fixed AMP/autocast + safer DataLoader + correct loss tracking.
 
 Key fixes:
 - Use torch.amp autocast/GradScaler correctly (no device_type kwarg).
-- Create GradScaler once (not every epoch).
+- Create GradScaler once.
 - Actually accumulate epoch_loss.
 - Make DataLoader robust: persistent_workers only if num_workers>0, and safe fallback values.
 - Use autocast only on CUDA; CPU path runs in fp32.
 """
 
 import os
-import pickle
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from src.equations.heat_conduction.params import generate_new_heat_data
-from src.train_latent_diffusion import HeatCondVideoDataset
+from src.data.hc_dataloader import load_or_generate_heat_flux, VAE_dataloader
 from src.diffusion.VAE import VAE3D, vae_loss
 
 from torch.amp import autocast, GradScaler
@@ -83,7 +80,6 @@ def print_flux_stats(
         for tt in top_t:
             print(f"    t={int(tt):2d}: {float(clipped_t[tt]):.6%}")
 
-
 def compute_flux_scale(raw_flux: np.ndarray, mode: str = "std") -> float:
     if raw_flux.size == 0:
         return 1.0
@@ -97,19 +93,14 @@ def compute_flux_scale(raw_flux: np.ndarray, mode: str = "std") -> float:
 
     return max(s, 1e-8)
 
-
 def apply_flux_scaling(raw_flux: np.ndarray, scale: float) -> np.ndarray:
     return (raw_flux / scale).astype(np.float32)
-
 
 def invert_flux_scaling(flux_norm: np.ndarray, scale: float) -> np.ndarray:
     return (flux_norm * scale).astype(np.float32)
 
-
 def main():
-    # -----------------------
     # Config
-    # -----------------------
     H = W = 128
     T = 32
     B = 4096
@@ -117,66 +108,27 @@ def main():
     FLUX_SCALE_MODE = "std"  # "std" | "p99"
     CLIP = 10.0
 
-    data_dir = os.path.join("data", "heat_conduction", f"vae_cache_{H}x{W}_T{T}_B{B}")
-    os.makedirs(data_dir, exist_ok=True)
-    flux_path = os.path.join(data_dir, "raw_flux.npy")
-    params_path = os.path.join(data_dir, "params_list.pkl")
+    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
 
-    # -----------------------
-    # Load or generate data
-    # -----------------------
-    if os.path.exists(flux_path) and os.path.exists(params_path):
-        print("Loading cached heat data...")
-        raw_flux = np.load(flux_path)  # (B,T,2,H,W)
-        with open(params_path, "rb") as f:
-            params_list = pickle.load(f)
-    else:
-        print("Generating heat conduction data...")
-        _raw_obs, raw_flux, params_list = generate_new_heat_data(
-            Nx=W,
-            Ny=H,
-            max_samples=B,
-            return_params=True,
-            return_flux=True,
-        )
-        np.save(flux_path, raw_flux)
-        with open(params_path, "wb") as f:
-            pickle.dump(params_list, f)
-        print("Data generation done.")
-
-    # -----------------------
     # Scaling (forward)
-    # -----------------------
     flux_scale = compute_flux_scale(raw_flux, mode=FLUX_SCALE_MODE)
-    raw_flux_norm = apply_flux_scaling(raw_flux, flux_scale)
-    raw_flux_norm = np.clip(raw_flux_norm, -CLIP, CLIP)
-
-    # VAE expects (B, C, T, H, W)
-    x = torch.from_numpy(raw_flux_norm).permute(0, 2, 1, 3, 4).float()
-
-    # -----------------------
-    # Dataset / DataLoader
-    # -----------------------
-    ds = HeatCondVideoDataset(x, params_list)
-
-    # You can tweak these:
     batch_size = 96
     num_workers = 4
 
-    dl = DataLoader(
-        ds,
+    # Dataset / DataLoader (flux-only, normalized + clipped inside dataset)
+    _ds, dl = VAE_dataloader(
+        raw_flux=raw_flux,
+        flux_scale=flux_scale,
+        clip=CLIP,
+        T=T,
+        H=H,
+        W=W,
         batch_size=batch_size,
-        shuffle=True,
         num_workers=num_workers,
-        pin_memory=True,
-        persistent_workers=(num_workers > 0),
-        prefetch_factor=4 if num_workers > 0 else None,
-        drop_last=True,
+        shuffle=True,
     )
 
-    # -----------------------
     # Model
-    # -----------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
     optimizer = torch.optim.AdamW(vae.parameters(), lr=1e-4)
@@ -185,9 +137,7 @@ def main():
     use_cuda_amp = (device.type == "cuda")
     scaler = GradScaler("cuda", enabled=use_cuda_amp)
 
-    # -----------------------
     # Train
-    # -----------------------
     epochs = 200
     vae.train()
 
@@ -195,7 +145,7 @@ def main():
         epoch_loss = 0.0
         pbar = tqdm(dl, desc=f"Epoch {epoch}", dynamic_ncols=True, mininterval=0.5)
 
-        for x0, _cond in pbar:
+        for x0 in pbar:
             x0 = x0.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
@@ -225,9 +175,7 @@ def main():
         avg = epoch_loss / max(1, len(dl))
         print(f"Epoch {epoch}: loss = {avg:.6f}")
 
-    # -----------------------
     # Save checkpoint (store scale + mode)
-    # -----------------------
     os.makedirs("checkpoints", exist_ok=True)
     ckpt = "checkpoints/vae3d_heat_flux_lat64.pt"
     torch.save(
@@ -244,12 +192,12 @@ def main():
     )
     print("Saved:", ckpt)
 
-    # -----------------------
     # Demo: invert scaling on one sample
-    # -----------------------
     vae.eval()
     with torch.no_grad():
-        xb = x[:1].to(device)  # normalized input
+        xb_np = apply_flux_scaling(raw_flux[:1], flux_scale)
+        xb_np = np.clip(xb_np, -CLIP, CLIP)
+        xb = torch.from_numpy(xb_np).permute(0, 2, 1, 3, 4).float().to(device)  # (B,C,T,H,W)
         recon_b, _, _ = vae(xb)
         recon_b_np = recon_b.cpu().permute(0, 2, 1, 3, 4).numpy()  # (B,T,2,H,W)
 

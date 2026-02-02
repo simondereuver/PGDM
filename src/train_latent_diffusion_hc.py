@@ -3,12 +3,13 @@ import numpy as np
 import torch
 from accelerate import Accelerator
 
-from src.data.latent_diffusion_data import load_or_generate_heat_flux, create_flux_dataloader
+from src.data.hc_dataloader import load_or_generate_heat_flux, ldm_dataloader
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
-
+from src.diffusion.physics_loss_fn import heat_loss_conduction
+from src.diffusion.diffusion_interface import LossConfig
 
 def main():
     # Data config
@@ -47,7 +48,7 @@ def main():
     batch_size = 8
     num_workers = 2
 
-    ds, dl = create_flux_dataloader(
+    ds, dl = ldm_dataloader(
         raw_flux=raw_flux,
         params_list=params_list,
         flux_scale=flux_scale,
@@ -100,6 +101,19 @@ def main():
     )
 
     epochs = 120
+
+    physics_fn = heat_loss_conduction(
+    decoder=vae.decoder,
+    flux_scale=flux_scale,
+    clip=CLIP,
+    dx=1.0,
+    k_min=5.0,
+    k_max=50.0,
+    w_boundary=1.0,
+    w_curl=0.1,  # tune
+    )
+    loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)  # tune
+
     loop = training_loop(
         loader=dl,
         model=model,
@@ -110,6 +124,8 @@ def main():
         clip_grad_norm=1.0,
         preprocess_batch=preprocess_batch,
         accelerator=accelerator,
+        loss_cfg=loss_cfg,
+        physics_loss_fn=physics_fn,
     )
 
     for _step, _st in enumerate(loop, start=1):

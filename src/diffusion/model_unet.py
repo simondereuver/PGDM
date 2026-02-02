@@ -49,7 +49,7 @@ class Unet(nn.Module, DiffusionInterface):
         self.sig_embed = sig_embed
 
         self.cond_vec_embed = nn.Sequential(
-            nn.Linear(5, temb_ch),
+            nn.Linear(2, temb_ch),
             nn.SiLU(),
             nn.Linear(temb_ch, temb_ch),
         )
@@ -182,7 +182,7 @@ class Unet(nn.Module, DiffusionInterface):
             if not torch.is_tensor(cvec):
                 cvec = torch.as_tensor(cvec)
             cvec = cvec.to(device=temb.device, dtype=temb.dtype)
-            assert cvec.shape == (B, 5), f"cond['vec'] must have shape (B, 5), got {tuple(cvec.shape)}"
+            assert cvec.shape == (B, 2), f"cond['vec'] must have shape (B, 2), got {tuple(cvec.shape)}"
             cond_vec_emb = self.cond_vec_embed(cvec)
             temb = temb + cond_vec_emb
 
