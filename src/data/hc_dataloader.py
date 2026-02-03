@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from src.equations.heat_conduction.params import generate_new_heat_data
+from src.equations.heat_conduction.params_dm import generate_new_heat_data
 
 def apply_flux_scaling(raw_flux: np.ndarray, scale: float) -> np.ndarray:
     return (raw_flux / float(scale)).astype(np.float32)

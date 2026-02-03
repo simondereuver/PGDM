@@ -1,7 +1,7 @@
 # src/equations/heat_conduction/params.py
 import numpy as np
 
-from src.equations.heat_conduction.solver import (
+from src.equations.heat_conduction.solver_dm import (
     generate_heat_conduction_data,
     make_gaussian_blob,
 )
