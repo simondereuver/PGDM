@@ -177,7 +177,9 @@ def vae_dataloader(
     W: int,
     batch_size: int,
     num_workers: int,
-    shuffle: bool = True,):
+    shuffle: bool = True,
+    drop_last: bool = True,
+):
     """Dataloader for VAE training (no conditioning)."""
     ds = VAEDataset(raw_flux, flux_scale=flux_scale, clip=clip, T=T, H=H, W=W)
     dl = DataLoader(
@@ -186,7 +188,7 @@ def vae_dataloader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=True,
-        drop_last=True,
+        drop_last=drop_last,
         persistent_workers=(num_workers > 0),
         prefetch_factor=4 if num_workers > 0 else None,
     )
