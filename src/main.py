@@ -60,20 +60,28 @@ def main() -> None:
         "seed": args.seed,
     }
 
-    if args.task == "navier_stokes":
+    if args.task == "navier":
         task_kwargs.update(
             {
                 "reynolds": args.reynolds,
                 "noise_std": args.noise_std,
             }
         )
-    elif args.task == "heat_conduction":
+    elif args.task == "heat":
         task_kwargs.update(
             {
                 "rho_cp": args.rho_cp,
                 "include_source_channel": (not args.no_source),
             }
         )
+    elif args.task == "electricity":
+        task_kwargs.update(
+            {
+                "rho_cp": args.rho_cp,
+                "include_source_channel": (not args.no_source),
+            }
+        )
+
 
     sr_cfg = SymbolicRegressionConfig(
         output_idx=args.sr_output_idx,
