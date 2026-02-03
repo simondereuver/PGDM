@@ -2,6 +2,8 @@ import os
 import numpy as np
 import torch
 from accelerate import Accelerator
+from datetime import datetime
+from torch.utils.tensorboard import SummaryWriter
 
 from src.data.hc_dataloader import load_or_generate_heat_flux, ldm_dataloader
 from src.diffusion.VAE import VAE3D
@@ -101,18 +103,39 @@ def main():
     )
 
     epochs = 120
+    #physics loss, comment/uncomment to enable/disable
+    physics_fn = None
+    
+    #physics_fn = heat_loss_conduction(
+    #    decoder=vae.decoder,
+    #    flux_scale=flux_scale,
+    #    clip=CLIP,
+    #    dx=1.0,
+    #    k_min=5.0,
+    #    k_max=50.0,
+    #    w_boundary=1.0,
+    #    w_curl=0.1,  # tune
+    #)
 
-    physics_fn = heat_loss_conduction(
-    decoder=vae.decoder,
-    flux_scale=flux_scale,
-    clip=CLIP,
-    dx=1.0,
-    k_min=5.0,
-    k_max=50.0,
-    w_boundary=1.0,
-    w_curl=0.1,  # tune
+    physics_name = "heat_loss_conduction"
+    loss_cfg = LossConfig(w_data=1.0, w_physics=0.0 if physics_fn is None else 0.1)
+
+    # Logging
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_dir = os.path.join("runs", "dm", run_id)
+    os.makedirs(log_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=log_dir)
+
+    writer.add_text(
+        "hparams",
+        (
+            f"H={H}, W={W}, T={T}, B={B}, train_B={train_B}, "
+            f"batch_size={batch_size}, num_workers={num_workers}, clip={CLIP}, "
+            f"flux_scale={flux_scale:.6e}, flux_scale_mode={flux_scale_mode}, "
+            f"physics_loss={physics_name if physics_fn is not None else 'none'}, "
+            f"w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, epochs={epochs}"
+        ),
     )
-    loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)  # tune
 
     loop = training_loop(
         loader=dl,
@@ -121,16 +144,22 @@ def main():
         epochs=epochs,
         lr=1e-4,
         preprocess_batch=preprocess_batch,
-        accelerator=accelerator,
+        accelerator=accelerator, 
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
     )
 
-    for _step, _st in enumerate(loop, start=1):
-        pass
+    try:
+        for _step, st in enumerate(loop, start=1):
+            writer.add_scalar("train/loss_total", float(st.loss.detach().cpu()), st.global_step)
+            writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
+            writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
+    finally:
+        writer.close()
 
     os.makedirs("checkpoints", exist_ok=True)
-    ckpt_out = "checkpoints/unet3d_latent_lat64_4060.pt"
+    physics_tag = "none" if physics_fn is None else physics_name
+    ckpt_out = f"checkpoints/unet3d_latent_lat64_phys={physics_tag}.pt"
     torch.save(
         {
             "state_dict": model.state_dict(),

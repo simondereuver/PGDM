@@ -67,12 +67,21 @@ def training_loop(loader      : DataLoader,
                   lr          : float = 1e-3,
                   preprocess_batch: Optional[Callable[[Any, torch.device], Any]] = None,
                   loss_cfg    : Optional[LossConfig] = None,
-                  physics_loss_fn: Optional[Callable[[torch.Tensor, Any], torch.Tensor]] = None):
+                  physics_loss_fn: Optional[Callable[[torch.Tensor, Any], torch.Tensor]] = None,
+                  ):
+    """
+    Training loop generator for diffusion models.
+    Yields a SimpleNamespace with keys if return_components is True:
+      loss: total loss
+      data_loss: data loss component
+      phys_loss: physics loss component (0 when physics disabled)
+    """
     accelerator = accelerator or Accelerator()
     loss_cfg = loss_cfg or LossConfig()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
 
+    global_step = 0
     for _ in (pbar := tqdm(range(epochs), desc="Training DM model")):
         for batch in loader:
             if preprocess_batch is not None:
@@ -80,7 +89,7 @@ def training_loop(loader      : DataLoader,
             model.train()
             optimizer.zero_grad()
             x0, sigma, eps, cond = generate_train_sample(batch, schedule)
-            loss = model.get_loss(
+            loss, data_loss, phys_loss = model.get_loss(
                 x0,
                 sigma,
                 eps,
@@ -90,10 +99,20 @@ def training_loop(loader      : DataLoader,
             )
 
             pbar.set_postfix(loss=f"{loss.item():.4f}")
-            #print(f"Loss: {loss.item()}")
-            yield SimpleNamespace(**locals())
+            yield SimpleNamespace(
+                loss=loss,
+                data_loss=data_loss,
+                phys_loss=phys_loss,
+                x0=x0,
+                sigma=sigma,
+                eps=eps,
+                cond=cond,
+                batch=batch,
+                global_step=global_step,
+            )
             accelerator.backward(loss)
             optimizer.step()
+            global_step += 1
 
 # Sampling function
 # TODO: add intermediate steps (scarce datapoints, add intermediate outputs to enrich a sequence)

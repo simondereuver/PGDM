@@ -43,16 +43,18 @@ class DiffusionInterface:
         cfg: LossConfig = LossConfig(),
         physics_loss_fn: Optional[Callable[[torch.Tensor, Any], torch.Tensor]] = None,
         cond: Any = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Eps-pred training objective + optional physics loss on x0_hat.
 
         physics_loss_fn(x0_hat, cond) -> scalar
+        Returns (total, data_loss, phys_loss).
         """
         xt = x0 + sigma * eps
         eps_hat = self.predict_eps(xt, sigma, cond=cond)
 
         data_loss = F.mse_loss(eps_hat, eps)
+        phys_loss = torch.tensor(0.0, device=data_loss.device)
         total = cfg.w_data * data_loss
 
         if cfg.w_physics > 0 and physics_loss_fn is not None:
@@ -60,5 +62,4 @@ class DiffusionInterface:
             x0_hat = xt - sigma * eps_hat
             phys_loss = physics_loss_fn(x0_hat, cond)
             total = total + cfg.w_physics * phys_loss
-
-        return total
+        return total, data_loss, phys_loss
