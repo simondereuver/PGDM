@@ -2,6 +2,10 @@ import numpy as np
 import copy
 from src.equations.heat_conduction.solver import generate_heat_conduction_data
 from src.equations.heat_conduction.animate import animate_batch_data
+import torch
+from torch.utils.data import Dataset, DataLoader
+
+
 def sample_simulation_params(Nx, Ny, dx=1, seed=42, num_params = 10):
     assert Nx > 0
     assert Ny > 0
@@ -40,7 +44,7 @@ def sample_simulation_params(Nx, Ny, dx=1, seed=42, num_params = 10):
 
     return params_list
 
-def generate_new_heat_data(Nx, Ny, dx=1, max_init_heat = 3000, max_base_k = 50, max_base_temp = 3000, max_samples = 1):
+def generate_new_heat_data(Nx, Ny, dx=1, max_init_heat = 3000, max_base_k = 50, max_base_temp = 3000, max_samples = 50,time_steps=100):
     init_heat_list = np.linspace(100, max_init_heat, 100)
     max_base_k_list = np.linspace(5.0, max_base_k)
     max_base_temp_list = np.linspace(0,max_base_temp, 10)
@@ -95,5 +99,5 @@ def generate_new_heat_data(Nx, Ny, dx=1, max_init_heat = 3000, max_base_k = 50, 
         if counter >= max_samples:
             break
 
-    return generate_heat_conduction_data(params_list)
-animate_batch_data(generate_new_heat_data(64,64))
+    return params_list
+#animate_batch_data(generate_new_heat_data(64,64))
