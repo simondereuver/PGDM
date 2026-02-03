@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from src.data.hc_dataloader import load_or_generate_heat_flux, VAE_dataloader
+from src.data.hc_dataloader import load_or_generate_heat_flux, vae_dataloader
 from src.diffusion.VAE import VAE3D, vae_loss
 
 from torch.amp import autocast, GradScaler
@@ -112,11 +112,12 @@ def main():
 
     # Scaling (forward)
     flux_scale = compute_flux_scale(raw_flux, mode=FLUX_SCALE_MODE)
-    batch_size = 96
+    #batch_size = 64 works on server gpu with 22GB
+    batch_size = 64
     num_workers = 4
 
     # Dataset / DataLoader (flux-only, normalized + clipped inside dataset)
-    _ds, dl = VAE_dataloader(
+    _ds, dl = vae_dataloader(
         raw_flux=raw_flux,
         flux_scale=flux_scale,
         clip=CLIP,
