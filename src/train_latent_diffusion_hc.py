@@ -27,7 +27,7 @@ def main():
     raw_flux = raw_flux[:train_B]
     params_list = params_list[:train_B]
 
-    vae_ckpt = "runpod/vae3d_heat_flux_lat64.pt"
+    vae_ckpt = "checkpoints/vae3d_heat_flux_lat64.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
     flux_scale = float(ckpt["flux_scale"])
@@ -45,7 +45,7 @@ def main():
         p.requires_grad_(False)
 
     # Dataset / Loader
-    batch_size = 8
+    batch_size = 12
     num_workers = 2
 
     ds, dl = ldm_dataloader(
@@ -95,9 +95,9 @@ def main():
         return mu, cond
 
     # Training loop
-    accelerator = accelerator or Accelerator(
+    accelerator = Accelerator(
         mixed_precision='fp16',
-        gradient_accumulation_steps=1,
+        gradient_accumulation_steps=2,
     )
 
     epochs = 120
@@ -120,8 +120,6 @@ def main():
         schedule=schedule,
         epochs=epochs,
         lr=1e-4,
-        grad_accum_steps=2,
-        clip_grad_norm=1.0,
         preprocess_batch=preprocess_batch,
         accelerator=accelerator,
         loss_cfg=loss_cfg,

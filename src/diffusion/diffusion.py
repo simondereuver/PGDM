@@ -8,7 +8,9 @@ from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Callable, Any
+
+from src.diffusion.diffusion_interface import LossConfig
 
 class Schedule:
     '''Diffusion noise schedules parameterized by sigma'''
@@ -62,17 +64,30 @@ def training_loop(loader      : DataLoader,
                   schedule    : Schedule,
                   accelerator : Optional[Accelerator] = None,
                   epochs      : int = 10000,
-                  lr          : float = 1e-3):
+                  lr          : float = 1e-3,
+                  preprocess_batch: Optional[Callable[[Any, torch.device], Any]] = None,
+                  loss_cfg    : Optional[LossConfig] = None,
+                  physics_loss_fn: Optional[Callable[[torch.Tensor, Any], torch.Tensor]] = None):
     accelerator = accelerator or Accelerator()
+    loss_cfg = loss_cfg or LossConfig()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
 
     for _ in (pbar := tqdm(range(epochs), desc="Training DM model")):
         for batch in loader:
+            if preprocess_batch is not None:
+                batch = preprocess_batch(batch, accelerator.device)
             model.train()
             optimizer.zero_grad()
             x0, sigma, eps, cond = generate_train_sample(batch, schedule)
-            loss = model.get_loss(x0, sigma, eps, cond=cond)
+            loss = model.get_loss(
+                x0,
+                sigma,
+                eps,
+                cond=cond,
+                cfg=loss_cfg,
+                physics_loss_fn=physics_loss_fn,
+            )
 
             pbar.set_postfix(loss=f"{loss.item():.4f}")
             #print(f"Loss: {loss.item()}")

@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+from torch.amp import autocast
 
 def _bc_loss_from_flux(flux: torch.Tensor, cond: dict, dx: float = 1.0) -> torch.Tensor:
     qx = flux[:, 0]  # (B,T,H,W)
@@ -31,7 +32,8 @@ def _curl_loss_from_flux(flux: torch.Tensor, cond: dict, k_min: float, k_max: fl
 
     d_kqy_dx = kqy[:, :, :, 1:] - kqy[:, :, :, :-1]
     d_kqx_dy = kqx[:, :, 1:, :] - kqx[:, :, :-1, :]
-    d_kqy_dx = F.pad(d_kqy_dx, (0, 1), mode="replicate")
+    # Pad width/right for d_kqy_dx and height/bottom for d_kqx_dy to restore shapes
+    d_kqy_dx = F.pad(d_kqy_dx, (0, 1, 0, 0), mode="replicate")
     d_kqx_dy = F.pad(d_kqx_dy, (0, 0, 0, 1), mode="replicate")
     curl = d_kqy_dx - d_kqx_dy
     return (curl ** 2).mean()
@@ -52,8 +54,8 @@ def heat_loss_conduction(
     """
 
     def physics_loss_fn(x0_hat_latent, cond):
-        # Decode once
-        with torch.no_grad():
+        # Decode once; use autocast to reduce memory on decoder
+        with torch.no_grad(), autocast(device_type="cuda"):
             flux_norm = decoder(x0_hat_latent)  # (B,2,T,H,W)
         flux = flux_norm * float(flux_scale)
         if clip is not None:
