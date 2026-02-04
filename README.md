@@ -14,6 +14,13 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
 pip install -r requirements.txt
 ```
 
+Specifically for JTH Server (VAE and DM training):
+```
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+pip install -r requirements_server.txt
+```
+
 ## Run examples
 
 Navier–Stokes SR (defaults: 64 steps, 64×64 grid, Reynolds 200):

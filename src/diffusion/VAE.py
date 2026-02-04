@@ -1,113 +1,88 @@
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-class Attention(nn.Module):
-    def __init__(self,channels, num_heads=5):
-        super(Attention, self).__init__()
-        self.norm = nn.LayerNorm(channels)
-        self.attention = nn.MultiheadAttention(
-            embed_dim=channels,
-            num_heads=num_heads,
-            batch_first=True
-        )
 
-class ConvBlock(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super(ConvBlock, self).__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
-            nn.GroupNorm(8,out_channels),
-            nn.ReLU(),
-            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
-            nn.GroupNorm(8,out_channels),
-            nn.ReLU()
-        )
-    def forward(self,x):
-        return self.net(x)
-
-class VAE(nn.Module):
-    def __init__(self, dim_size, hidden_size):
-        super(VAE,self).__init__()
-        self.encoder = nn.Sequential(
-            nn.Conv2d(dim_size, 16,kernel_size=3),
-            nn.Flatten(),
-            nn.Linear(3072, 2048),
-            nn.Linear(2048, 1024),
-            nn.Linear(1024, hidden_size)
-            )
-        self.decoder = nn.Sequential(
-            nn.Linear(hidden_size, 1024),
-            nn.Linear(1024, 2048),
-            nn.Linear(2048, 3072),
-            nn.ConvTranspose2d(3072,16,kernel_size=3),
-            nn.Conv3d(16, dim_size,kernel_size=3),
-            nn.Tanh()
-
-        )
-    def encode(self,x):
-        return self.encoder(x)
-    def decode(self,x):
-        return self.decoder(x)
-    def forward(self,x):
-        return self.decode(self.encode(x))
-    
 class Encoder3D(nn.Module):
-    def __init__(self, latent_dim):
+    """
+    Compress H,W only; keep T intact.
+    Input:  (B, C, T, H, W)
+    Output: mu/logvar (B, latent_dim, T, H', W')
+    """
+    def __init__(self, latent_dim, in_ch: int = 3, base_ch: int = 32, num_downsamples: int = 3):
         super().__init__()
 
-        self.conv = nn.Sequential(
-            nn.Conv3d(3, 32, kernel_size=3, stride=2, padding=1),  # 16³
-            nn.Tanh(),
-            nn.Conv3d(32, 64, kernel_size=3, stride=2, padding=1), # 8³
-            nn.Tanh(),
-            nn.Conv3d(64, 128, kernel_size=3, stride=2, padding=1),# 4³
-            nn.Tanh()
-        )
+        layers = []
+        ch = in_ch
+        for i in range(num_downsamples):
+            out_ch = base_ch * (2 ** i)
+            layers.append(nn.Conv3d(ch, out_ch, kernel_size=3, stride=(1, 2, 2), padding=1))
+            layers.append(nn.SiLU())
+            ch = out_ch
+        self.conv = nn.Sequential(*layers)
 
-        self.flatten = nn.Flatten()
-        self.fc_mu = nn.Linear(8192, latent_dim)
-        self.fc_logvar = nn.Linear(8192, latent_dim)
+        self.to_mu = nn.Conv3d(ch, latent_dim, kernel_size=1)
+        self.to_logvar = nn.Conv3d(ch, latent_dim, kernel_size=1)
 
     def forward(self, x):
-        x = self.conv(x)
-        x = self.flatten(x)
-        mu = self.fc_mu(x)
-        logvar = self.fc_logvar(x)
+        h = self.conv(x)
+        mu = self.to_mu(h)
+        logvar = self.to_logvar(h)
         return mu, logvar
 
+
 def reparameterize(mu, logvar):
+    # stable std
     std = torch.exp(0.5 * logvar)
     eps = torch.randn_like(std)
     return mu + eps * std
 
+
 class Decoder3D(nn.Module):
-    def __init__(self, latent_dim):
+    """
+    Decode latents that preserve T and upsample H,W only.
+    Input:  (B, latent_dim, T, H', W')
+    Output: (B, out_ch, T, H, W)
+    """
+    def __init__(self, latent_dim, out_ch: int = 3, base_ch: int = 32, num_upsamples: int = 3):
         super().__init__()
 
-        self.fc = nn.Linear(latent_dim, 128 * 4 * 4 * 4)
+        layers = []
+        ch = latent_dim
+        for i in reversed(range(num_upsamples)):
+            out_ch_i = base_ch * (2 ** i)
+            layers.append(
+                nn.ConvTranspose3d(
+                    ch,
+                    out_ch_i,
+                    kernel_size=3,
+                    stride=(1, 2, 2),
+                    padding=1,
+                    output_padding=(0, 1, 1),
+                )
+            )
+            layers.append(nn.SiLU())
+            ch = out_ch_i
 
-        self.deconv = nn.Sequential(
-            nn.ConvTranspose3d(128, 64, kernel_size=3, stride=2, padding=1), # 8³
-            nn.Tanh(),
-            nn.ConvTranspose3d(64, 32, kernel_size=3, stride=2, padding=1),  # 16³
-            nn.Tanh(),
-            nn.ConvTranspose3d(32, 3, kernel_size=3, stride=2, padding=0),   # 32³
-            nn.Tanh()  # use Tanh if data ∈ [-1,1]
-        )
+        layers.append(nn.Conv3d(ch, out_ch, kernel_size=3, padding=1))
+        self.deconv = nn.Sequential(*layers)
 
     def forward(self, z):
-        x = self.fc(z)
-        x = x.view(-1, 128, 4, 4, 4)
-        x = self.deconv(x)
-        return x
+        return self.deconv(z)
+
 
 class VAE3D(nn.Module):
-    def __init__(self, latent_dim=128):
+    def __init__(
+        self,
+        latent_dim=128,
+        in_ch: int = 3,
+        out_ch: int = 3,
+        base_ch: int = 32,
+        num_downsamples: int = 3,
+    ):
         super().__init__()
-        self.encoder = Encoder3D(latent_dim)
-        self.decoder = Decoder3D(latent_dim)
+        self.encoder = Encoder3D(latent_dim, in_ch=in_ch, base_ch=base_ch, num_downsamples=num_downsamples)
+        self.decoder = Decoder3D(latent_dim, out_ch=out_ch, base_ch=base_ch, num_upsamples=num_downsamples)
 
     def forward(self, x):
         mu, logvar = self.encoder(x)
@@ -116,21 +91,17 @@ class VAE3D(nn.Module):
         return recon, mu, logvar
 
 
-def vae_loss(recon_x, x, mu, logvar):
-    recon_loss = F.mse_loss(recon_x, x, reduction='sum')
-    kl = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
-    return recon_loss + kl
+def vae_loss(recon_x, x, mu, logvar, beta: float = 1e-4):
+    """
+    Returns: (total_loss, recon_loss, kl)
+    recon_loss uses mean over batch for stable magnitudes.
+    """
+    # Mean squared error over all elements, averaged over batch
+    recon_loss = F.mse_loss(recon_x, x, reduction="mean")
 
-#vae = VAE3D()
-#optimizer = torch.optim.Adam(vae.parameters(), lr=1e-5)
-#for _ in range(1000):
-#    x = torch.rand((15,3,27,27,27))
-#    x_pred, mu, logvar = vae(x)
-#    loss = vae_loss(x_pred,x, mu, logvar)
-#    optimizer.zero_grad()
-#    loss.backward()
-#    optimizer.step()
-#    print(loss)
-#
-#
-#
+    # KL per batch (mean)
+    # KL = 0.5 * sum(exp(logvar) + mu^2 - 1 - logvar)
+    kl = 0.5 * torch.mean(torch.exp(logvar) + mu.pow(2) - 1.0 - logvar)
+
+    total = recon_loss + beta * kl
+    return total, recon_loss, kl
