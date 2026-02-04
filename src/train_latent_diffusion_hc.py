@@ -10,7 +10,7 @@ from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
-from src.diffusion.physics_loss_fn import heat_loss_conduction
+from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 
 def main():
@@ -104,21 +104,25 @@ def main():
 
     epochs = 120
     #physics loss, comment/uncomment to enable/disable
-    physics_fn = None
+    #physics_fn = None
     
-    #physics_fn = heat_loss_conduction(
-    #    decoder=vae.decoder,
-    #    flux_scale=flux_scale,
-    #    clip=CLIP,
-    #    dx=1.0,
-    #    k_min=5.0,
-    #    k_max=50.0,
-    #    w_boundary=1.0,
-    #    w_curl=0.1,  # tune
-    #)
+    physics_fn = hc_physics_loss(
+        decoder=vae.decoder,
+        flux_scale=flux_scale,
+        clip=CLIP,
+        dx=1.0,
+        k_min=5.0,
+        k_max=50.0,
+        w_bc=1.0,
+        w_div=0.1,
+        #w_curl=0.1,
+        w_smooth=0.0,
+        band=1,
+    )
 
-    physics_name = "heat_loss_conduction"
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.0 if physics_fn is None else 0.1)
+
+    physics_name = "hc_loss"
 
     # Logging
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
