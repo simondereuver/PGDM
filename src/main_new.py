@@ -13,7 +13,7 @@ def parse_args() -> argparse.Namespace:
     #Common
     parser.add_argument("--type", type=str, default="heat")
     parser.add_argument("--timesteps", type=int, default=64)
-    parser.add_argument("--grid", type=int, default=64, help="Grid resolution (square)")
+    parser.add_argument("--grid", type=int, default=128, help="Grid resolution (square)")
     parser.add_argument("--seed", type=int, default=0)
 
     #Heat-Only

@@ -34,8 +34,8 @@ def new_generate_heat_conduction_data(params_list, time_steps = 100, return_flux
     for params in params_list:
         Nx, Ny = params["Nx"], params["Ny"]
         dx = params["dx"]
-        data = np.zeros((time_steps, 3, Ny, Nx), dtype=np.float32)
-        flux = np.zeros((time_steps, 2, Ny, Nx), dtype=np.float32)
+        data = np.zeros((time_steps, 3, Nx, Ny), dtype=np.float32)
+        flux = np.zeros((time_steps, 2, Nx, Ny), dtype=np.float32)
         grid = params["temp"]
         T_prev = copy.deepcopy(grid)
         T_prev2 = copy.deepcopy(grid)
@@ -51,7 +51,7 @@ def new_generate_heat_conduction_data(params_list, time_steps = 100, return_flux
         source_continuous = params["source_continuous"]
 
         source_applied = False
-        source_data = np.zeros((time_steps, 1, Ny, Nx), dtype=np.float32)
+        source_data = np.zeros((time_steps, 1, Nx, Ny), dtype=np.float32)
         for m in range(time_steps):
             T_new = grid.copy()
 

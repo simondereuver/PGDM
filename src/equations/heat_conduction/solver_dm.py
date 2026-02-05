@@ -79,25 +79,25 @@ def generate_heat_conduction_data(
         internal_steps = int(time_steps) * int(save_every)
 
         # --- Ensure all fields are in (Ny, Nx) ---
-        T_yx, T_transposed = _ensure_yx(params["temp"].astype(np.float32), Nx, Ny, "temp")
-        k_yx, k_transposed = _ensure_yx(params["k"].astype(np.float32), Nx, Ny, "k")
+        T = params["temp"].astype(np.float32)
+        k = params["k"].astype(np.float32)
 
         # source blob may be stored in params; if not, treat as zeros
         if "_source_blob" in params and params["_source_blob"] is not None:
-            blob_yx, blob_transposed = _ensure_yx(params["_source_blob"].astype(np.float32), Nx, Ny, "_source_blob")
+            blob = params["_source_blob"].astype(np.float32)
         else:
-            blob_yx = np.zeros((Ny, Nx), dtype=np.float32)
-            blob_transposed = False
+            blob = np.zeros((Nx, Ny), dtype=np.float32)
+            #blob_transposed = False
 
-        if T_transposed != k_transposed:
-            # This indicates mixed conventions in params; fix by forcing both to yx.
-            # We already did; but warn via exception to avoid silent wrong math.
-            raise ValueError("Inconsistent array conventions: temp and k use different (Nx,Ny)/(Ny,Nx) layouts.")
+        #if T_transposed != k_transposed:
+        #    # This indicates mixed conventions in params; fix by forcing both to yx.
+        #    # We already did; but warn via exception to avoid silent wrong math.
+        #    raise ValueError("Inconsistent array conventions: temp and k use different (Nx,Ny)/(Ny,Nx) layouts.")
 
         # --- Allocate outputs in standard (Ny, Nx) ---
-        data = np.zeros((time_steps, 3, Ny, Nx), dtype=np.float32)
-        flux = np.zeros((time_steps, 2, Ny, Nx), dtype=np.float32) if return_flux else None
-        flux_faces = np.zeros((time_steps, 4, Ny, Nx), dtype=np.float32) if return_flux_faces else None
+        data = np.zeros((time_steps, 3, Nx, Ny), dtype=np.float32)
+        flux = np.zeros((time_steps, 2, Nx, Ny), dtype=np.float32) if return_flux else None
+        flux_faces = np.zeros((time_steps, 4, Nx, Ny), dtype=np.float32) if return_flux_faces else None
 
         # --- RNG + time profile ---
         rng = np.random.default_rng(params.get("seed", None))
@@ -106,17 +106,17 @@ def generate_heat_conduction_data(
         a_internal = np.repeat(a_out, save_every).astype(np.float32)
 
         # --- Prepare mutable state ---
-        T = T_yx.copy()
+        T = T.copy()
         T_saved_prev = None
         T_saved_prev2 = None
         out_t = 0
 
         # Preallocate working arrays to avoid per-step allocations
         # (We keep boundaries 0; compute interior only.)
-        qx_p = np.zeros((Ny, Nx), dtype=np.float32)
-        qx_m = np.zeros((Ny, Nx), dtype=np.float32)
-        qy_p = np.zeros((Ny, Nx), dtype=np.float32)
-        qy_m = np.zeros((Ny, Nx), dtype=np.float32)
+        qx_p = np.zeros((Nx, Ny), dtype=np.float32)
+        qx_m = np.zeros((Nx, Ny), dtype=np.float32)
+        qy_p = np.zeros((Nx, Ny), dtype=np.float32)
+        qy_m = np.zeros((Nx, Ny), dtype=np.float32)
 
         # Interior views
         Iy = slice(1, -1)
@@ -130,19 +130,19 @@ def generate_heat_conduction_data(
             source = A * blob_yx  # (Ny, Nx)
 
             # --- Vectorized fluxes on interior ---
-            Tc = T[Iy, Ix]
+            Tc = T[Ix, Iy]
 
             # Neighbors (x is columns, y is rows)
-            Txp = T[Iy, 2:]     # x+1
-            Txm = T[Iy, :-2]    # x-1
-            Typ = T[2:, Ix]     # y+1
-            Tym = T[:-2, Ix]    # y-1
+            Txp = T[Ix, 2:]     # x+1
+            Txm = T[Ix, :-2]    # x-1
+            Typ = T[2:, Iy]     # y+1
+            Tym = T[:-2, Iy]    # y-1
 
-            kc = k_yx[Iy, Ix]
-            kx_p = k_yx[Iy, 2:]
-            kx_m = k_yx[Iy, :-2]
-            ky_p = k_yx[2:, Ix]
-            ky_m = k_yx[:-2, Ix]
+            kc = k[Ix, Iy]
+            kx_p = k[Ix, 2:]
+            kx_m = k[Ix, :-2]
+            ky_p = k[2:, Iy]
+            ky_m = k[:-2, Iy]
 
             # harmonic means (add small eps to avoid div0)
             eps = 1e-12
@@ -151,16 +151,16 @@ def generate_heat_conduction_data(
             kyp = (2.0 * kc * ky_p) / (kc + ky_p + eps)
             kym = (2.0 * kc * ky_m) / (kc + ky_m + eps)
 
-            qx_p[Iy, Ix] = -kxp * (Txp - Tc) / dx
-            qx_m[Iy, Ix] = -kxm * (Tc - Txm) / dx
-            qy_p[Iy, Ix] = -kyp * (Typ - Tc) / dx
-            qy_m[Iy, Ix] = -kym * (Tc - Tym) / dx
+            qx_p[Ix, Iy] = -kxp * (Txp - Tc) / dx
+            qx_m[Ix, Iy] = -kxm * (Tc - Txm) / dx
+            qy_p[Ix, Iy] = -kyp * (Typ - Tc) / dx
+            qy_m[Ix, Iy] = -kym * (Tc - Tym) / dx
 
-            div_q = -(qx_p[Iy, Ix] - qx_m[Iy, Ix] + qy_p[Iy, Ix] - qy_m[Iy, Ix]) / dx
+            div_q = -(qx_p[Ix, Iy] - qx_m[Ix, Iy] + qy_p[Ix, Iy] - qy_m[Ix, Iy]) / dx
 
             # --- Update temperature ---
             T_new = T.copy()
-            T_new[Iy, Ix] = Tc + dt * (div_q + source[Iy, Ix])
+            T_new[Ix, Iy] = Tc + dt * (div_q + source[Ix, Iy])
 
             # Neumann BCs
             T_new[0, :] = T_new[1, :]
@@ -261,8 +261,8 @@ def reconstruct_from_flux_faces(
         if source is not None:
             source = source[None, ...]
 
-    B, T, _, Ny, Nx = flux_faces.shape
-    out = np.zeros((B, T, 3, Ny, Nx), dtype=np.float32)
+    B, T, _, Nx, Ny = flux_faces.shape
+    out = np.zeros((B, T, 3, Nx, Ny), dtype=np.float32)
 
     Iy = slice(1, -1)
     Ix = slice(1, -1)
@@ -278,7 +278,7 @@ def reconstruct_from_flux_faces(
             qy_m = flux_faces[b, t, 3]
 
             div_q = np.zeros_like(T_prev)
-            div_q[Iy, Ix] = -(qx_p[Iy, Ix] - qx_m[Iy, Ix] + qy_p[Iy, Ix] - qy_m[Iy, Ix]) / dx
+            div_q[Ix, Iy] = -(qx_p[Ix, Iy] - qx_m[Ix, Iy] + qy_p[Ix, Iy] - qy_m[Ix, Iy]) / dx
 
             s = 0.0
             if source is not None:

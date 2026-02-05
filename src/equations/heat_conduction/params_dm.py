@@ -132,7 +132,7 @@ def generate_new_heat_data(
 
                             params["source_pos"] = (nx, ny)
                             params["source_sigma_pix"] = float(np.random.uniform(1.5, 6.0))
-                            params["source_time_mode"] = "random_blocks"
+                            params["source_time_mode"] = "constant"
 
                             # k field
                             k = np.ones((Nx, Ny), dtype=np.float32) * base_k
@@ -189,7 +189,7 @@ def generate_new_heat_data(
         if return_params:
             return data, flux, params_list
         return data, flux
-
+    
     data = generate_heat_conduction_data(
         params_list,
         time_steps=time_steps,
