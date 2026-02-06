@@ -127,7 +127,7 @@ def generate_heat_conduction_data(
             amp = float(a_internal[m])
             # scale source similarly to your old logic:
             A = (float(params["init_heat"]) / dt) * amp
-            source = A * blob_yx  # (Ny, Nx)
+            source = A * blob  # (Ny, Nx)
 
             # --- Vectorized fluxes on interior ---
             Tc = T[Ix, Iy]
