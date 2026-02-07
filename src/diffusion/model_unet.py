@@ -2,7 +2,7 @@
 import torch
 from torch import nn
 from einops import rearrange
-from .unet_parts import (Normalize3D, Upsample3D, Downsample3D, ResnetBlock3D, SpatialAttnBlock, Attention, TemporalAttnBlock, CrossAttnBlock3D)
+from .unet_parts import (Normalize3D, Upsample3D, Downsample3D, ResnetBlock3D, SpatialAttnBlock, Attention, TemporalAttnBlock, CrossAttnBlock3D, PositionalEncoding)
 from .diffusion_interface import DiffusionInterface
 
 class Unet(nn.Module, DiffusionInterface):
@@ -28,6 +28,7 @@ class Unet(nn.Module, DiffusionInterface):
         cond_map_channels: int = 3,
         ctx_dim: int = 256,
         cond_pool: int = 4,
+        patch_size: int = 4,
     ):
         super().__init__()
         assert len(channels) >= 2, "Minimum 2 levels required."
@@ -48,20 +49,17 @@ class Unet(nn.Module, DiffusionInterface):
         # Embedding: sigma -> (B, temb_ch), embedd sigma is many times done rather than raw sigma, gives richer representation
         self.sig_embed = sig_embed
 
-        self.cond_vec_embed = nn.Sequential(
-            nn.Linear(2, temb_ch),
-            nn.SiLU(),
-            nn.Linear(temb_ch, temb_ch),
-        )
-
+        # TODO: LOOK AT THIS
+        #CROSS ATTENTiON
         self.cond_map_proj = nn.Conv3d(cond_map_channels, ctx_dim, kernel_size=1)
         self.cond_map_pool = nn.AvgPool3d(
             kernel_size=(1, cond_pool, cond_pool),
             stride=(1, cond_pool, cond_pool),
         )
+        pooled_res = in_dim // cond_pool
+        self.ctx_pos = PositionalEncoding(ctx_dim, pooled_res, pooled_res)
 
-        # start: go from in_ch (will probably be 2 from x and y) -> channels[0] (128 or smth, depending on how large model we want)
-        # transform to correct form, in_ch = 2 -> 128 or what we choose
+        # start: go from in_ch (this is something from VAE) -> to first layer channels in Unet (channels[0])
         self.conv_in = nn.Conv3d(in_ch, channels[0], kernel_size=(1,3,3), stride=1, padding=(0,1,1))
 
         # downsampling
@@ -85,8 +83,8 @@ class Unet(nn.Module, DiffusionInterface):
                             )
         
             if curr_res in self.attn_resolutions:
-                    level_blocks.append(SpatialAttnBlock(next_ch))
-                    level_blocks.append(TemporalAttnBlock(next_ch))
+                    level_blocks.append(SpatialAttnBlock(next_ch, pos_emb=PositionalEncoding(next_ch, curr_res, curr_res)))
+                    level_blocks.append(TemporalAttnBlock(next_ch, pos_emb=nn.Embedding(seq_len, next_ch)))
                     level_blocks.append(CrossAttnBlock3D(next_ch, ctx_dim))
 
             self.down_blocks.append(level_blocks)
@@ -105,8 +103,8 @@ class Unet(nn.Module, DiffusionInterface):
             dropout=dropout, 
             temb_channels=temb_ch
             )
-        self.mid_spatial_attn = SpatialAttnBlock(curr_ch)
-        self.mid_temporal_attn = TemporalAttnBlock(curr_ch)
+        self.mid_spatial_attn = SpatialAttnBlock(curr_ch, pos_emb=PositionalEncoding(curr_ch, curr_res, curr_res))
+        self.mid_temporal_attn = TemporalAttnBlock(curr_ch, pos_emb=nn.Embedding(seq_len, curr_ch))
         self.mid_cross_attn = CrossAttnBlock3D(curr_ch, ctx_dim)
         self.mid2 = ResnetBlock3D(
             in_ch=curr_ch, 
@@ -151,8 +149,8 @@ class Unet(nn.Module, DiffusionInterface):
                 )
 
             if curr_res in attn_resolutions:
-                    level_blocks.append(SpatialAttnBlock(out_ch_level))
-                    level_blocks.append(TemporalAttnBlock(out_ch_level))
+                    level_blocks.append(SpatialAttnBlock(out_ch_level, pos_emb=PositionalEncoding(out_ch_level, curr_res, curr_res)))
+                    level_blocks.append(TemporalAttnBlock(out_ch_level, pos_emb=nn.Embedding(seq_len, out_ch_level)))
                     level_blocks.append(CrossAttnBlock3D(out_ch_level, ctx_dim))
             
             self.up_blocks.append(level_blocks)
@@ -177,14 +175,14 @@ class Unet(nn.Module, DiffusionInterface):
         assert self.sig_embed is not None, "Set sig_embed=SigmaEmbedderSinCos(temb_ch)"
         temb = self.sig_embed(B, sigma_vec)  # (B, temb_ch)
 
-        if cond is not None and isinstance(cond, dict) and "vec" in cond:
-            cvec = cond["vec"]
-            if not torch.is_tensor(cvec):
-                cvec = torch.as_tensor(cvec)
-            cvec = cvec.to(device=temb.device, dtype=temb.dtype)
-            assert cvec.shape == (B, 2), f"cond['vec'] must have shape (B, 2), got {tuple(cvec.shape)}"
-            cond_vec_emb = self.cond_vec_embed(cvec)
-            temb = temb + cond_vec_emb
+        #if cond is not None and isinstance(cond, dict) and "vec" in cond:
+            #cvec = cond["vec"]
+            #if not torch.is_tensor(cvec):
+            #    cvec = torch.as_tensor(cvec)
+            #cvec = cvec.to(device=temb.device, dtype=temb.dtype)
+            #assert cvec.shape == (B, 2), f"cond['vec'] must have shape (B, 2), got {tuple(cvec.shape)}"
+            #cond_vec_emb = self.cond_vec_embed(cvec)
+            #temb = temb + cond_vec_emb
 
         ctx_tokens = None
         if cond is not None and isinstance(cond, dict) and "maps" in cond:
@@ -197,6 +195,7 @@ class Unet(nn.Module, DiffusionInterface):
             )
             m = self.cond_map_proj(maps)
             m = self.cond_map_pool(m)
+            m = self.ctx_pos(m)
             ctx_tokens = rearrange(m, "b d t h w -> b (t h w) d")
 
         # start
