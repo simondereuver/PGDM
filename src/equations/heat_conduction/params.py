@@ -81,8 +81,8 @@ def generate_new_heat_data(Nx, Ny, dx=1, max_init_heat = 3000, max_base_k = 50, 
 
                             params["temp"] = temp
                             assert type(k) == np.ndarray
-                            k_max = k.max()
-                            params["dt"] = 0.8 * (dx**2 / (8 * k_max))
+                            #k_max = k.max()
+                            params["dt"] = 0.8 * (dx**2 / (8 * max_base_k))
                             params_list.append(params)
 
                             counter += 1

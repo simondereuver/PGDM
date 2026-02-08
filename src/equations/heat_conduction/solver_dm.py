@@ -81,6 +81,15 @@ def generate_heat_conduction_data(
         # --- Ensure all fields are in (Ny, Nx) ---
         T_yx, T_transposed = _ensure_yx(params["temp"].astype(np.float32), Nx, Ny, "temp")
         k_yx, k_transposed = _ensure_yx(params["k"].astype(np.float32), Nx, Ny, "k")
+        # --- Explicit diffusion stability check (CFL condition) ---
+        k_max = float(np.max(k_yx))
+        if k_max > 0.0:
+            dt_max = dx * dx / (4.0 * k_max)
+            if dt > dt_max:
+                raise ValueError(
+                    f"Unstable explicit scheme: dt={dt:.3e} exceeds "
+                    f"dt_max={dt_max:.3e} (dx^2 / (4*max(k)))"
+                )
 
         # source blob may be stored in params; if not, treat as zeros
         if "_source_blob" in params and params["_source_blob"] is not None:
