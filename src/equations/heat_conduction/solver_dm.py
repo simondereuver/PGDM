@@ -1,213 +1,321 @@
-# src/equations/heat_conduction/params.py
 import numpy as np
+from tqdm import tqdm
 
-from src.equations.heat_conduction.solver_dm import (
-    generate_heat_conduction_data,
-    make_gaussian_blob,
-)
-
-# GLOBAL DATASET STABILITY RULES
-K_MIN_ALLOWED = 5.0
-K_MAX_ALLOWED = 50.0   # cap conductivity so dt can be global and stable
-DT_SAFETY = 0.8        # safety factor for dt scheme
-
-def compute_dt_global(dx: float, k_max_allowed: float = K_MAX_ALLOWED) -> float:
+def _ensure_yx(arr: np.ndarray, Nx: int, Ny: int, name: str):
     """
-    Global dt chosen for stability of explicit scheme using the worst-case conductivity.
-    Matches your previous formula:
-        dt = 0.8 * (dx^2 / (8 * k_max))
-    but now k_max is fixed to k_max_allowed for all samples.
+    Ensure array is in (Ny, Nx) layout.
+    Accepts either (Ny, Nx) or legacy (Nx, Ny) and transposes if needed.
+
+    Returns:
+      arr_yx: (Ny, Nx)
+      was_transposed: bool
     """
-    return float(DT_SAFETY * (dx**2 / (8.0 * float(k_max_allowed))))
+    if arr.shape == (Ny, Nx):
+        return arr, False
+    if arr.shape == (Nx, Ny):
+        return arr.T, True
+    raise ValueError(f"{name} shape {arr.shape} incompatible with Nx={Nx}, Ny={Ny}")
 
-
-def sample_simulation_params(Nx, Ny, dx=1.0, seed=42, num_params=10):
+def make_time_profile(time_steps: int, mode="random_blocks", rng=None) -> np.ndarray:
     """
-    (Kept for compatibility) Returns params with:
-      - k clipped to [K_MIN_ALLOWED, K_MAX_ALLOWED]
-      - dt fixed globally across all samples
+    Create a(t) in [0,1] with random on/off intervals.
+    Returns shape (time_steps,) float32.
     """
-    assert Nx > 0 and Ny > 0
-    params_list = []
+    rng = np.random.default_rng() if rng is None else rng
+    a = np.zeros((time_steps,), dtype=np.float32)
 
-    dt_global = compute_dt_global(dx, K_MAX_ALLOWED)
+    if mode == "impulse":
+        a[0] = 1.0
+        return a
 
-    for i in range(num_params):
-        np.random.seed(seed + i)
+    if mode == "constant":
+        a[:] = 1.0
+        return a
 
-        params = {}
-        params["Nx"] = Nx
-        params["Ny"] = Ny
-        params["dx"] = float(dx)
+    # random_blocks: random on segments
+    n_blocks = int(rng.integers(1, 4))  # 1..3 on-blocks
+    for _ in range(n_blocks):
+        start = int(rng.integers(0, time_steps))
+        dur = int(rng.integers(max(1, time_steps // 16), max(2, time_steps // 4)))
+        end = min(time_steps, start + dur)
+        amp = float(rng.uniform(0.3, 1.0))
+        a[start:end] = np.maximum(a[start:end], amp)
 
-        params["init_heat"] = float(np.random.uniform(100, 3000))
-        params["source_continuous"] = bool(np.random.rand() < 0.5)
+    # sometimes make it continuous (more often on)
+    if rng.random() < 0.3:
+        a = np.maximum(a, 0.2).astype(np.float32)
 
-        params["source_pos"] = (
-            int(np.random.randint(Nx // 4, 3 * Nx // 4)),
-            int(np.random.randint(Ny // 4, 3 * Ny // 4)),
-        )
+    return a
 
-        base_k = float(np.random.uniform(K_MIN_ALLOWED, K_MAX_ALLOWED))
-        k = np.ones((Nx, Ny), dtype=np.float32) * base_k
-
-        if np.random.rand() < 0.7:
-            x0 = int(np.random.randint(10, Nx - 20))
-            y0 = int(np.random.randint(10, Ny - 20))
-            w = int(np.random.randint(5, 25))
-            h = int(np.random.randint(5, 25))
-            k[x0:x0 + w, y0:y0 + h] *= float(np.random.uniform(0.2, 3.0))
-
-        # CAP k
-        k = np.clip(k, K_MIN_ALLOWED, K_MAX_ALLOWED).astype(np.float32)
-        params["k"] = k
-
-        base_temp = float(np.random.randint(0, 50))
-        temp = np.ones((Nx, Ny), dtype=np.float32) * base_temp
-        params["temp"] = temp
-
-        # FIX dt globally
-        params["dt"] = float(dt_global)
-
-        params_list.append(params)
-
-    return params_list
-
-
-def generate_new_heat_data(
-    Nx,
-    Ny,
-    dx=1,
-    max_init_heat=3000,
-    max_base_k=50,       # kept for API compatibility but we override with K_MAX_ALLOWED
-    max_base_temp=3000,
-    max_samples=1,
-    save_every: int = 4,
-    time_steps: int = 32,
-    return_params: bool = False,
+def generate_heat_conduction_data(
+    params_list,
+    time_steps: int = 100,
     return_flux: bool = False,
-):
+    return_flux_faces: bool = False,
+    save_every: int = 1,
+) -> np.ndarray:
     """
-    Generates heat conduction data with:
-      - k capped to [K_MIN_ALLOWED, K_MAX_ALLOWED]
-      - dt fixed globally across all samples based on K_MAX_ALLOWED
+    Generates heat conduction data for each params in params_list.
+
+    Output:
+      final_data: (B, T, 3, Ny, Nx) where channels are [T, T_dot, T_ddot].
+
+    If return_flux=True:
+      final_flux: (B, T, 2, Ny, Nx) where channels are [qx, qy] (cell-centered).
+
+    If return_flux_faces=True:
+      final_flux_faces: (B, T, 4, Ny, Nx) with channels [qx_p, qx_m, qy_p, qy_m]
+      (face fluxes, interior filled; boundaries 0).
     """
+    data_list = []
+    flux_list = []
+    flux_faces_list = []
 
-    dx = float(dx)
-    dt_global = compute_dt_global(dx, K_MAX_ALLOWED)
-    dt_saved_global = dt_global * int(save_every)
+    for params in tqdm(params_list, desc="Generating heat data"):
+        Nx, Ny = int(params["Nx"]), int(params["Ny"])
+        dx = float(params["dx"])
+        dt = float(params["dt"])
+        dt_saved = dt * int(save_every)
+        internal_steps = int(time_steps) * int(save_every)
 
-    init_heat_list = np.linspace(100, max_init_heat, 100)
+        # --- Ensure all fields are in (Ny, Nx) ---
+        T_yx, T_transposed = _ensure_yx(params["temp"].astype(np.float32), Nx, Ny, "temp")
+        k_yx, k_transposed = _ensure_yx(params["k"].astype(np.float32), Nx, Ny, "k")
+        # --- Explicit diffusion stability check (CFL condition) ---
+        k_max = float(np.max(k_yx))
+        if k_max > 0.0:
+            dt_max = dx * dx / (4.0 * k_max)
+            if dt > dt_max:
+                raise ValueError(
+                    f"Unstable explicit scheme: dt={dt:.3e} exceeds "
+                    f"dt_max={dt_max:.3e} (dx^2 / (4*max(k)))"
+                )
 
-    # Your original code had: np.linspace(5.0, max_base_k) (default num=50)
-    # But we want to guarantee k stays in [K_MIN_ALLOWED, K_MAX_ALLOWED].
-    base_k_list = np.linspace(K_MIN_ALLOWED, K_MAX_ALLOWED, 50)
+        # source blob may be stored in params; if not, treat as zeros
+        if "_source_blob" in params and params["_source_blob"] is not None:
+            blob_yx, blob_transposed = _ensure_yx(params["_source_blob"].astype(np.float32), Nx, Ny, "_source_blob")
+        else:
+            blob_yx = np.zeros((Ny, Nx), dtype=np.float32)
+            blob_transposed = False
 
-    base_temp_list = np.linspace(0, max_base_temp, 10)
-    Nx_list = np.linspace(5, Nx - Nx % 5, 5).astype(int)
-    Ny_list = np.linspace(5, Ny - Ny % 5, 5).astype(int)
+        if T_transposed != k_transposed:
+            # This indicates mixed conventions in params; fix by forcing both to yx.
+            # We already did; but warn via exception to avoid silent wrong math.
+            raise ValueError("Inconsistent array conventions: temp and k use different (Nx,Ny)/(Ny,Nx) layouts.")
 
-    params_list = []
-    counter = 0
+        # --- Allocate outputs in standard (Ny, Nx) ---
+        data = np.zeros((time_steps, 3, Ny, Nx), dtype=np.float32)
+        flux = np.zeros((time_steps, 2, Ny, Nx), dtype=np.float32) if return_flux else None
+        flux_faces = np.zeros((time_steps, 4, Ny, Nx), dtype=np.float32) if return_flux_faces else None
 
-    for init_heat in init_heat_list:
-        init_heat = float(init_heat)
-        for base_k in base_k_list:
-            base_k = float(base_k)
-            for base_temp in base_temp_list:
-                base_temp = float(base_temp)
-                for nx in Nx_list:
-                    nx = int(nx)
-                    for ny in Ny_list:
-                        ny = int(ny)
+        # --- RNG + time profile ---
+        rng = np.random.default_rng(params.get("seed", None))
+        a_out = make_time_profile(time_steps, mode=params.get("source_time_mode", "random_blocks"), rng=rng)
+        params["_a_out"] = a_out.copy()
+        a_internal = np.repeat(a_out, save_every).astype(np.float32)
 
-                        for i in range(2):
-                            params = {}
-                            params["Nx"] = int(Nx)
-                            params["Ny"] = int(Ny)
-                            params["dx"] = dx
+        # --- Prepare mutable state ---
+        T = T_yx.copy()
+        T_saved_prev = None
+        T_saved_prev2 = None
+        out_t = 0
 
-                            params["init_heat"] = init_heat
-                            params["source_continuous"] = bool(False if i > 0 else True)
+        # Preallocate working arrays to avoid per-step allocations
+        # (We keep boundaries 0; compute interior only.)
+        qx_p = np.zeros((Ny, Nx), dtype=np.float32)
+        qx_m = np.zeros((Ny, Nx), dtype=np.float32)
+        qy_p = np.zeros((Ny, Nx), dtype=np.float32)
+        qy_m = np.zeros((Ny, Nx), dtype=np.float32)
 
-                            params["source_pos"] = (nx, ny)
-                            params["source_sigma_pix"] = float(np.random.uniform(1.5, 6.0))
-                            params["source_time_mode"] = "random_blocks"
+        # Interior views
+        Iy = slice(1, -1)
+        Ix = slice(1, -1)
 
-                            # k field
-                            k = np.ones((Nx, Ny), dtype=np.float32) * base_k
+        for m in range(internal_steps):
+            # --- source ---
+            amp = float(a_internal[m])
+            # scale source similarly to your old logic:
+            A = (float(params["init_heat"]) / dt) * amp
+            source = A * blob_yx  # (Ny, Nx)
 
-                            if np.random.rand() < 0.7:
-                                x0 = int(np.random.randint(10, Nx - 20))
-                                y0 = int(np.random.randint(10, Ny - 20))
-                                w = int(np.random.randint(5, 25))
-                                h = int(np.random.randint(5, 25))
-                                k[x0:x0 + w, y0:y0 + h] *= float(np.random.uniform(0.2, 3.0))
+            # --- Vectorized fluxes on interior ---
+            Tc = T[Iy, Ix]
 
-                            # CAP k
-                            k = np.clip(k, K_MIN_ALLOWED, K_MAX_ALLOWED).astype(np.float32)
-                            params["k"] = k
+            # Neighbors (x is columns, y is rows)
+            Txp = T[Iy, 2:]     # x+1
+            Txm = T[Iy, :-2]    # x-1
+            Typ = T[2:, Ix]     # y+1
+            Tym = T[:-2, Ix]    # y-1
 
-                            # initial temperature
-                            temp = np.ones((Nx, Ny), dtype=np.float32) * base_temp
-                            params["temp"] = temp
+            kc = k_yx[Iy, Ix]
+            kx_p = k_yx[Iy, 2:]
+            kx_m = k_yx[Iy, :-2]
+            ky_p = k_yx[2:, Ix]
+            ky_m = k_yx[:-2, Ix]
 
-                            # FIX dt globally
-                            params["dt"] = float(dt_global)
-                            params["save_every"] = int(save_every)
-                            params["dt_saved"] = float(dt_saved_global)
+            # harmonic means (add small eps to avoid div0)
+            eps = 1e-12
+            kxp = (2.0 * kc * kx_p) / (kc + kx_p + eps)
+            kxm = (2.0 * kc * kx_m) / (kc + kx_m + eps)
+            kyp = (2.0 * kc * ky_p) / (kc + ky_p + eps)
+            kym = (2.0 * kc * ky_m) / (kc + ky_m + eps)
 
-                            # precompute spatial source blob
-                            cx, cy = params["source_pos"]
-                            params["_source_blob"] = make_gaussian_blob(
-                                Nx, Ny, int(cx), int(cy), params["source_sigma_pix"]
-                            )
+            qx_p[Iy, Ix] = -kxp * (Txp - Tc) / dx
+            qx_m[Iy, Ix] = -kxm * (Tc - Txm) / dx
+            qy_p[Iy, Ix] = -kyp * (Typ - Tc) / dx
+            qy_m[Iy, Ix] = -kym * (Tc - Tym) / dx
 
-                            params_list.append(params)
-                            counter += 1
+            div_q = -(qx_p[Iy, Ix] - qx_m[Iy, Ix] + qy_p[Iy, Ix] - qy_m[Iy, Ix]) / dx
 
-                            if counter >= max_samples:
-                                break
-                        if counter >= max_samples:
-                            break
-                    if counter >= max_samples:
-                        break
-                if counter >= max_samples:
-                    break
-            if counter >= max_samples:
-                break
-        if counter >= max_samples:
-            break
+            # --- Update temperature ---
+            T_new = T.copy()
+            T_new[Iy, Ix] = Tc + dt * (div_q + source[Iy, Ix])
+
+            # Neumann BCs
+            T_new[0, :] = T_new[1, :]
+            T_new[-1, :] = T_new[-2, :]
+            T_new[:, 0] = T_new[:, 1]
+            T_new[:, -1] = T_new[:, -2]
+
+            # --- Save every N internal steps ---
+            if (m % save_every) == (save_every - 1):
+                x = T_new  # saved frame in (Ny,Nx)
+
+                # time derivatives at SAVE resolution
+                if T_saved_prev is None:
+                    x_dot = np.zeros_like(x)
+                    x_ddot = np.zeros_like(x)
+                elif T_saved_prev2 is None:
+                    x_dot = (x - T_saved_prev) / dt_saved
+                    x_ddot = np.zeros_like(x)
+                else:
+                    x_dot = (x - T_saved_prev) / dt_saved
+                    x_ddot = (x - 2.0 * T_saved_prev + T_saved_prev2) / (dt_saved ** 2)
+
+                data[out_t, 0] = x
+                data[out_t, 1] = x_dot
+                data[out_t, 2] = x_ddot
+
+                if return_flux_faces:
+                    flux_faces[out_t, 0] = qx_p
+                    flux_faces[out_t, 1] = qx_m
+                    flux_faces[out_t, 2] = qy_p
+                    flux_faces[out_t, 3] = qy_m
+
+                if return_flux:
+                    # cell-centered fluxes: average of face fluxes
+                    flux[out_t, 0] = 0.5 * (qx_p + qx_m)
+                    flux[out_t, 1] = 0.5 * (qy_p + qy_m)
+
+                T_saved_prev2 = T_saved_prev
+                T_saved_prev = x.copy()
+                out_t += 1
+
+            T = T_new
+
+        if out_t != time_steps:
+            raise RuntimeError(f"Saved {out_t} frames but expected {time_steps}")
+
+        data_list.append(data)
+        if return_flux:
+            flux_list.append(flux)
+        if return_flux_faces:
+            flux_faces_list.append(flux_faces)
+
+    final_data = np.stack(data_list, axis=0)  # (B,T,3,Ny,Nx)
 
     if return_flux:
-        data, flux = generate_heat_conduction_data(
-            params_list,
-            time_steps=time_steps,
-            return_flux=True,
-            save_every=save_every,
-        )
-        if return_params:
-            return data, flux, params_list
-        return data, flux
+        final_flux = np.stack(flux_list, axis=0)  # (B,T,2,Ny,Nx)
+        if return_flux_faces:
+            final_flux_faces = np.stack(flux_faces_list, axis=0)  # (B,T,4,Ny,Nx)
+            return final_data, final_flux, final_flux_faces
+        return final_data, final_flux
 
-    data = generate_heat_conduction_data(
-        params_list,
-        time_steps=time_steps,
-        save_every=save_every,
-    )
-    if return_params:
-        return data, params_list
-    return data
+    return final_data
 
+def make_gaussian_blob(Nx: int, Ny: int, cx: int, cy: int, sigma_pix: float) -> np.ndarray:
+    """
+    Return blob in standard (Ny, Nx) layout.
+    cx, cy are in (x,y) coordinates.
+    """
+    x = np.arange(Nx)[None, :]  # (1, Nx)
+    y = np.arange(Ny)[:, None]  # (Ny, 1)
+    blob = np.exp(-(((x - cx) ** 2) + ((y - cy) ** 2)) / (2.0 * sigma_pix ** 2)).astype(np.float32)
 
-if __name__ == "__main__":
-    data, flux, params_list = generate_new_heat_data(
-        64, 64,
-        max_samples=10,
-        time_steps=32,
-        save_every=4,
-        return_params=True,
-        return_flux=True,
-    )
-    print("dt_global (example):", params_list[0]["dt"])
-    print("k min/max (example):", float(params_list[0]["k"].min()), float(params_list[0]["k"].max()))
+    m = float(blob.max())
+    if m > 0:
+        blob /= m
+    return blob
+
+def reconstruct_from_flux_faces(
+    flux_faces: np.ndarray,
+    T0: np.ndarray,
+    dt: float,
+    dx: float,
+    source: np.ndarray | None = None,
+    bc: str = "neumann",
+) -> np.ndarray:
+    """
+    Reconstruct temperature using face fluxes (exact stencil match).
+
+    flux_faces: (T, 4, Ny, Nx) or (B, T, 4, Ny, Nx) with [qx_p, qx_m, qy_p, qy_m]
+    T0: (Ny, Nx)
+
+    Returns: (B,T,3,Ny,Nx) or (T,3,Ny,Nx) if no batch.
+    """
+    has_batch = flux_faces.ndim == 5
+    if not has_batch:
+        flux_faces = flux_faces[None, ...]
+        T0 = T0[None, ...]
+        if source is not None:
+            source = source[None, ...]
+
+    B, T, _, Ny, Nx = flux_faces.shape
+    out = np.zeros((B, T, 3, Ny, Nx), dtype=np.float32)
+
+    Iy = slice(1, -1)
+    Ix = slice(1, -1)
+
+    for b in range(B):
+        T_prev = T0[b].astype(np.float32).copy()
+        T_prev2 = T_prev.copy()
+
+        for t in range(T):
+            qx_p = flux_faces[b, t, 0]
+            qx_m = flux_faces[b, t, 1]
+            qy_p = flux_faces[b, t, 2]
+            qy_m = flux_faces[b, t, 3]
+
+            div_q = np.zeros_like(T_prev)
+            div_q[Iy, Ix] = -(qx_p[Iy, Ix] - qx_m[Iy, Ix] + qy_p[Iy, Ix] - qy_m[Iy, Ix]) / dx
+
+            s = 0.0
+            if source is not None:
+                s = source[b, t]
+
+            T_new = T_prev + dt * (div_q + s)
+
+            if bc == "neumann":
+                T_new[0, :] = T_new[1, :]
+                T_new[-1, :] = T_new[-2, :]
+                T_new[:, 0] = T_new[:, 1]
+                T_new[:, -1] = T_new[:, -2]
+
+            if t == 0:
+                T_dot = np.zeros_like(T_new)
+                T_ddot = np.zeros_like(T_new)
+            elif t == 1:
+                T_dot = (T_new - T_prev) / dt
+                T_ddot = np.zeros_like(T_new)
+            else:
+                T_dot = (T_new - T_prev) / dt
+                T_ddot = (T_new - 2 * T_prev + T_prev2) / (dt ** 2)
+
+            out[b, t, 0] = T_new
+            out[b, t, 1] = T_dot
+            out[b, t, 2] = T_ddot
+
+            T_prev2[:] = T_prev
+            T_prev[:] = T_new
+
+    return out[0] if not has_batch else out
