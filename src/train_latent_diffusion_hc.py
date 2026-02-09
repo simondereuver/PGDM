@@ -1,6 +1,7 @@
 import os
 import numpy as np
 import torch
+import torch.multiprocessing as mp
 from accelerate import Accelerator
 from datetime import datetime
 from torch.utils.tensorboard import SummaryWriter
@@ -14,6 +15,9 @@ from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 
 def main():
+    # Avoid /dev/shm exhaustion on multi-worker dataloaders
+    #mp.set_sharing_strategy("file_system")
+
     # Data config
     H = W = 128
     T = 32
@@ -40,6 +44,19 @@ def main():
     #print(f"[Flux] raw min/max/std: {raw_flux.min():.3e} {raw_flux.max():.3e} {raw_flux.std():.3e}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Using device:", device)
+    print("num gpu available", torch.cuda.device_count())
+
+    # Backend speed knobs
+    torch.backends.cudnn.benchmark = True
+    if torch.cuda.is_available():
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            print("Enabled TF32 for matmul")
+        except AttributeError:
+            print("allow_tf32 not supported on this CUDA version")
+            pass
+
     vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
     vae.load_state_dict(ckpt["state_dict"])
     vae.eval()
@@ -48,7 +65,7 @@ def main():
 
     # Dataset / Loader
     batch_size = 12
-    num_workers = 2
+    num_workers = 8  # tune dataloader throughput
 
     ds, dl = ldm_dataloader(
         raw_flux=raw_flux,
@@ -76,7 +93,7 @@ def main():
         temb_ch=temb_ch,
         sig_embed=sig_embed,
         channels=[64, 128, 256, 256],
-        attn_resolutions=[16, 8],
+        attn_resolutions= [8],#[16, 8],
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=3,
@@ -84,17 +101,32 @@ def main():
 
     schedule = ScheduleLogLinear(N=1000, sigma_min=0.02, sigma_max=10.0)
 
-    # Preprocess: encode x0 -> mu latents (on the fly, per batch)
+    ## Preprocess: encode x0 -> mu latents (on the fly, per batch)
     def preprocess_batch(batch, device_):
         x0_flux_norm, cond = batch
         x0_flux_norm = x0_flux_norm.to(device_, non_blocking=True)
 
         if isinstance(cond, dict):
-            cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
+            cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}  # maps stays 128x128
 
         with torch.no_grad():
             mu, _logvar = vae.encoder(x0_flux_norm)  # (B,64,T,32,32)
         return mu, cond
+
+    #def preprocess_batch(batch, device_):
+    #    x0_flux_norm, cond = batch
+    #    x0_flux_norm = x0_flux_norm.to(device_, non_blocking=True)
+#
+    #    if isinstance(cond, dict):
+    #        cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
+#
+    #    # Downsample cond maps to latent resolution (32x32)
+    #    if cond is not None and "maps" in cond:
+    #        cond["maps"] = downsample_cond_maps(cond["maps"], factor=4)
+#
+    #    with torch.no_grad():
+    #        mu, _logvar = vae.encoder(x0_flux_norm)  # (B,64,T,32,32)
+    #    return mu, cond
 
     # Training loop
     accelerator = Accelerator(
@@ -146,7 +178,7 @@ def main():
         model=model,
         schedule=schedule,
         epochs=epochs,
-        lr=1e-4,
+        lr=1e-4, # test 3e-5 later, first compare 1e-4 with new fixes
         preprocess_batch=preprocess_batch,
         accelerator=accelerator, 
         loss_cfg=loss_cfg,
@@ -163,7 +195,7 @@ def main():
 
     os.makedirs("checkpoints", exist_ok=True)
     physics_tag = "none" if physics_fn is None else physics_name
-    ckpt_out = f"checkpoints/unet3d_latent_lat64_phys={physics_tag}.pt"
+    ckpt_out = f"checkpoints/unet3d_SMALL_latent_lat64_phys={physics_tag}.pt"
     torch.save(
         {
             "state_dict": model.state_dict(),
