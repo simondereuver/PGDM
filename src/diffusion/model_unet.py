@@ -2,6 +2,7 @@
 import torch
 from torch import nn
 from einops import rearrange
+import torch.nn.functional as F
 from .unet_parts import (Normalize3D, Upsample3D, Downsample3D, ResnetBlock3D, SpatialAttnBlock, Attention, TemporalAttnBlock, CrossAttnBlock3D, PositionalEncoding)
 from .diffusion_interface import DiffusionInterface
 
@@ -51,13 +52,22 @@ class Unet(nn.Module, DiffusionInterface):
 
         # TODO: LOOK AT THIS
         #CROSS ATTENTiON
+        # --- CROSS ATTENTION (multi-scale ctx tokens) ---
+        self.ctx_dim = ctx_dim
+        self.cond_map_channels = cond_map_channels
+
+        # project cond map channels -> ctx_dim
         self.cond_map_proj = nn.Conv3d(cond_map_channels, ctx_dim, kernel_size=1)
-        self.cond_map_pool = nn.AvgPool3d(
-            kernel_size=(1, cond_pool, cond_pool),
-            stride=(1, cond_pool, cond_pool),
-        )
-        pooled_res = in_dim // cond_pool
-        self.ctx_pos = PositionalEncoding(ctx_dim, pooled_res, pooled_res)
+
+        # which U-Net resolutions will use cross-attn?
+        # include bottleneck res too (if you apply cross-attn there)
+        bottleneck_res = in_dim // (2 ** (len(channels) - 1))
+        self.ctx_resolutions = sorted(set(attn_resolutions + [bottleneck_res]))
+
+        # per-resolution positional encoding for ctx grids
+        self.ctx_pos = nn.ModuleDict({
+            str(r): PositionalEncoding(ctx_dim, r, r) for r in self.ctx_resolutions
+        })
 
         # start: go from in_ch (this is something from VAE) -> to first layer channels in Unet (channels[0])
         self.conv_in = nn.Conv3d(in_ch, channels[0], kernel_size=(1,3,3), stride=1, padding=(0,1,1))
@@ -184,19 +194,17 @@ class Unet(nn.Module, DiffusionInterface):
             #cond_vec_emb = self.cond_vec_embed(cvec)
             #temb = temb + cond_vec_emb
 
-        ctx_tokens = None
+        ctx_by_res = {}
         if cond is not None and isinstance(cond, dict) and "maps" in cond:
             maps = cond["maps"]
             if not torch.is_tensor(maps):
                 maps = torch.as_tensor(maps)
             maps = maps.to(device=x.device, dtype=x.dtype)
+
             assert maps.ndim == 5 and maps.shape[0] == B and maps.shape[1] == self.cond_map_channels, (
                 f"cond['maps'] must have shape (B, Cc, T, H, W) with B={B} and Cc={self.cond_map_channels}, got {tuple(maps.shape)}"
             )
-            m = self.cond_map_proj(maps)
-            m = self.cond_map_pool(m)
-            m = self.ctx_pos(m)
-            ctx_tokens = rearrange(m, "b d t h w -> b (t h w) d")
+            ctx_by_res = self._build_ctx_tokens(maps)
 
         # start
         h = self.conv_in(x)
@@ -206,8 +214,9 @@ class Unet(nn.Module, DiffusionInterface):
         for i, (level_blocks, down) in enumerate(zip(self.down_blocks, self.downsamples)):
             for block in level_blocks:
                 if isinstance(block, CrossAttnBlock3D):
-                    if ctx_tokens is not None:
-                        h = block(h, ctx_tokens)
+                    ctx = self._pick_ctx(ctx_by_res, h.shape[-1])
+                    if ctx is not None:
+                        h = block(h, ctx)
                 else:
                     h = block(h, temb)
             if i < len(self.channels) - 1:   # don't store bottom skip
@@ -218,8 +227,10 @@ class Unet(nn.Module, DiffusionInterface):
         h = self.mid1(h, temb)
         h = self.mid_spatial_attn(h)
         h = self.mid_temporal_attn(h)
-        if ctx_tokens is not None:
-            h = self.mid_cross_attn(h, ctx_tokens)
+        if ctx_by_res:
+            ctx = self._pick_ctx(ctx_by_res, h.shape[-1])
+            if ctx is not None:
+                h = self.mid_cross_attn(h, ctx)
         h = self.mid2(h, temb)
 
         # upsample: pop one skip per level
@@ -229,9 +240,47 @@ class Unet(nn.Module, DiffusionInterface):
             h = torch.cat([h, skip], dim=1)
             for block in level_blocks:
                 if isinstance(block, CrossAttnBlock3D):
-                    if ctx_tokens is not None:
-                        h = block(h, ctx_tokens)
+                    ctx = self._pick_ctx(ctx_by_res, h.shape[-1])
+                    if ctx is not None:
+                        h = block(h, ctx)
                 else:
                     h = block(h, temb)
 
         return self.out_layer(h)
+
+    def _ctx_downsample(self, m: torch.Tensor, target_res: int) -> torch.Tensor:
+        """
+        m: (B, D, T, Hc, Wc) after cond_map_proj
+        returns: (B, D, T, target_res, target_res)
+        """
+        B, D, T, Hc, Wc = m.shape
+        # treat time as batch so we can use 2D interpolate
+        x = m.permute(0, 2, 1, 3, 4).reshape(B * T, D, Hc, Wc)
+        x = F.interpolate(x, size=(target_res, target_res), mode="area")  # stable for continuous maps
+        x = x.reshape(B, T, D, target_res, target_res).permute(0, 2, 1, 3, 4)
+        return x
+
+    def _build_ctx_tokens(self, maps: torch.Tensor) -> dict[int, torch.Tensor]:
+        """
+        maps: (B, Cc, T, H, W) (full-res, e.g. 128x128)
+        returns dict: res -> ctx_tokens (B, N, ctx_dim) where N = T*res*res
+        """
+        # project channels first at full res
+        m = self.cond_map_proj(maps)  # (B, ctx_dim, T, H, W)
+
+        ctx_by_res = {}
+        for r in self.ctx_resolutions:
+            mr = self._ctx_downsample(m, r)              # (B, ctx_dim, T, r, r)
+            mr = self.ctx_pos[str(r)](mr)                # add learned pos enc at that r
+            ctx = rearrange(mr, "b d t h w -> b (t h w) d")
+            ctx_by_res[r] = ctx
+        return ctx_by_res
+
+    def _pick_ctx(self, ctx_by_res: dict[int, torch.Tensor], curr_res: int) -> torch.Tensor | None:
+        if not ctx_by_res:
+            return None
+        if curr_res in ctx_by_res:
+            return ctx_by_res[curr_res]
+        # fallback: choose nearest resolution
+        nearest = min(ctx_by_res.keys(), key=lambda r: abs(r - curr_res))
+        return ctx_by_res[nearest]

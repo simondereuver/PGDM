@@ -87,18 +87,27 @@ def training_loop(loader      : DataLoader,
             if preprocess_batch is not None:
                 batch = preprocess_batch(batch, accelerator.device)
             model.train()
-            optimizer.zero_grad()
-            x0, sigma, eps, cond = generate_train_sample(batch, schedule)
-            loss, data_loss, phys_loss = model.get_loss(
-                x0,
-                sigma,
-                eps,
-                cond=cond,
-                cfg=loss_cfg,
-                physics_loss_fn=physics_loss_fn,
-            )
+
+            with accelerator.accumulate(model):
+                optimizer.zero_grad(set_to_none=True)
+                x0, sigma, eps, cond = generate_train_sample(batch, schedule)
+                loss, data_loss, phys_loss = model.get_loss(
+                    x0,
+                    sigma,
+                    eps,
+                    cond=cond,
+                    cfg=loss_cfg,
+                    physics_loss_fn=physics_loss_fn,
+                )
+
+            
+                accelerator.backward(loss)
+                optimizer.step()
+            if accelerator.sync_gradients:
+                global_step += 1
 
             pbar.set_postfix(loss=f"{loss.item():.4f}")
+            
             yield SimpleNamespace(
                 loss=loss,
                 data_loss=data_loss,
@@ -110,9 +119,6 @@ def training_loop(loader      : DataLoader,
                 batch=batch,
                 global_step=global_step,
             )
-            accelerator.backward(loss)
-            optimizer.step()
-            global_step += 1
 
 # Sampling function
 # TODO: add intermediate steps (scarce datapoints, add intermediate outputs to enrich a sequence)
