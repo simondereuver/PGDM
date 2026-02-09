@@ -2,7 +2,9 @@ import os
 import pickle
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+from typing import Optional
 
 from src.equations.heat_conduction.params_dm import generate_new_heat_data
 
@@ -48,12 +50,39 @@ def build_cond_from_params(params: dict, T: int, H: int, W: int) -> dict:
     maps = torch.cat([k_map, source, bmask], dim=0)  # (3,T,H,W)
 
     # --- vec conditioning ---
-    k_max_sample = float(np.max(params["k"]))
-    k_max_norm = k_max_sample / 50.0
-    init_heat_norm = float(params["init_heat"]) / 3000.0
+    #k_max_sample = float(np.max(params["k"]))
+    #k_max_norm = k_max_sample / 50.0
+    #init_heat_norm = float(params["init_heat"]) / 3000.0
 
-    vec = torch.tensor([k_max_norm, init_heat_norm], dtype=torch.float32)
-    return {"maps": maps, "vec": vec}
+    #vec = torch.tensor([k_max_norm, init_heat_norm], dtype=torch.float32)
+    return {"maps": maps}# , "vec": vec}
+
+
+def downsample_cond_maps_cpu(maps: torch.Tensor, factor: int) -> torch.Tensor:
+    """Downsample conditioning maps on CPU to reduce transfer/compute cost.
+
+    maps: (3, T, H, W)
+    Returns: (3, T, H/factor, W/factor)
+    """
+    if factor == 1:
+        return maps
+
+    c, t, h, w = maps.shape
+    if h % factor != 0 or w % factor != 0:
+        raise ValueError(f"Downsample factor {factor} not divisible for maps shape {maps.shape}")
+
+    # treat time as batch to reuse 2D pooling
+    x = maps.permute(1, 0, 2, 3)  # (T,3,H,W)
+    k = x[:, 0:1]
+    src = x[:, 1:2]
+    bmask = x[:, 2:3]
+
+    k_ds = F.avg_pool2d(k, kernel_size=factor, stride=factor)
+    src_ds = F.avg_pool2d(src, kernel_size=factor, stride=factor)
+    bmask_ds = F.max_pool2d(bmask, kernel_size=factor, stride=factor)
+
+    x_ds = torch.cat([k_ds, src_ds, bmask_ds], dim=1)  # (T,3,H/f,W/f)
+    return x_ds.permute(1, 0, 2, 3)  # (3,T,H/f,W/f)
 
 
 class VAEDataset(Dataset):
@@ -113,13 +142,13 @@ def collate_fn(batch):
     Batch:
       x0: (B,2,T,H,W)
       maps: (B,3,T,H,W)
-            vec: (B,2)
+      OLD: removed vec: (B,2)
     """
     x0s, conds = zip(*batch)
     x0_b = torch.stack(x0s, dim=0)
     maps_b = torch.stack([c["maps"] for c in conds], dim=0)
-    vec_b = torch.stack([c["vec"] for c in conds], dim=0)
-    return x0_b, {"maps": maps_b, "vec": vec_b}
+    #vec_b = torch.stack([c["vec"] for c in conds], dim=0)
+    return x0_b, {"maps": maps_b}# , "vec": vec_b}
 
 def load_or_generate_heat_flux(H: int, W: int, T: int, B: int, data_root: str = "data/heat_conduction"):
     data_dir = os.path.join(data_root, f"vae_cache_{H}x{W}_T{T}_B{B}")
@@ -152,7 +181,9 @@ def ldm_dataloader(
     W: int,
     batch_size: int,
     num_workers: int,
-    shuffle: bool = True,):
+    shuffle: bool = True,
+    pin_memory_device: Optional[str] = None,
+):
     """Dataloader for Latent Diffusion Model training (using conditioning)."""
     ds = LDMDataset(raw_flux, params_list, flux_scale=flux_scale, clip=clip, T=T, H=H, W=W)
     dl = DataLoader(
@@ -161,6 +192,7 @@ def ldm_dataloader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=True,
+        pin_memory_device=pin_memory_device,
         drop_last=True,
         persistent_workers=(num_workers > 0),
         prefetch_factor=4 if num_workers > 0 else None,
