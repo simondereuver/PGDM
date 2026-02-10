@@ -64,7 +64,7 @@ def main():
         p.requires_grad_(False)
 
     # Dataset / Loader
-    batch_size = 12
+    batch_size = 16
     num_workers = 8  # tune dataloader throughput
 
     ds, dl = ldm_dataloader(
@@ -93,7 +93,7 @@ def main():
         temb_ch=temb_ch,
         sig_embed=sig_embed,
         channels=[64, 128, 256, 256],
-        attn_resolutions= [8],#[16, 8],
+        attn_resolutions= [16,8],#[16, 8],
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=3,
@@ -134,7 +134,7 @@ def main():
         gradient_accumulation_steps=2,
     )
 
-    epochs = 120
+    epochs = 150
     #physics loss, comment/uncomment to enable/disable
     #physics_fn = None
     
@@ -143,18 +143,23 @@ def main():
         flux_scale=flux_scale,
         clip=CLIP,
         dx=1.0,
-        k_min=5.0,
-        k_max=50.0,
         w_bc=1.0,
         w_div=0.1,
-        #w_curl=0.1,
+        w_spec=0.1,
         w_smooth=0.0,
         band=1,
+        div_mask_mode="invert_bmask",
+        latent_clip=3.0,
+        latent_soft_clip=True,
+        decode_fp32=True,
+        spec_use_log1p=True,
+        spec_use_ratio=False,
     )
+
 
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.0 if physics_fn is None else 0.1)
 
-    physics_name = "hc_loss"
+    physics_name = "hc_loss" if physics_fn is not None else "none"
 
     # Logging
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -172,6 +177,17 @@ def main():
             f"w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, epochs={epochs}"
         ),
     )
+    MAX_W = 0.2     # final physics weight (matches your loss_cfg w_physics target)
+    WARMUP = 50     # epochs with 0 physics
+    RAMP = 50       # epochs to ramp from 0 -> MAX_W
+
+    def phys_w(epoch: int) -> float:
+        if epoch < WARMUP:
+            return 0.0
+        if epoch < WARMUP + RAMP:
+            # linear ramp
+            return MAX_W * (epoch - WARMUP + 1) / RAMP
+        return MAX_W
 
     loop = training_loop(
         loader=dl,
@@ -185,14 +201,53 @@ def main():
         physics_loss_fn=physics_fn,
     )
 
+    #try:
+    #    for _step, st in enumerate(loop, start=1):
+    #        writer.add_scalar("train/loss_total", float(st.loss.detach().cpu()), st.global_step)
+    #        writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
+    #        writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
+    #finally:
+    #    writer.close()
+    # Start at 0, we will ramp this ourselves
+    loss_cfg.w_physics = 0.0
+
+    MAX_W = 0.1     # final physics weight multiplier (this multiplies your bc/div/spec internal weights)
+    WARMUP = 50     # epochs with 0 physics
+    RAMP = 40       # epochs to ramp from 0 -> MAX_W
+
+    def phys_w(epoch: int) -> float:
+        if epoch < WARMUP:
+            return 0.0
+        if epoch < WARMUP + RAMP:
+            # linear ramp from 0 to MAX_W over RAMP epochs
+            return MAX_W * (epoch - WARMUP + 1) / RAMP
+        return MAX_W
+
+    steps_per_epoch = len(dl)  # batches per epoch
+    batch_seen = 0
+
+    # epoch 0 weight (applies immediately)
+    loss_cfg.w_physics = phys_w(0)
+    writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
+
     try:
-        for _step, st in enumerate(loop, start=1):
+        for st in loop:
             writer.add_scalar("train/loss_total", float(st.loss.detach().cpu()), st.global_step)
             writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
             writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
+
+            batch_seen += 1
+
+            # end of epoch -> set next epoch's weight now
+            if (batch_seen % steps_per_epoch) == 0:
+                next_epoch = batch_seen // steps_per_epoch
+                loss_cfg.w_physics = phys_w(next_epoch)
+                writer.add_scalar("train/w_physics", loss_cfg.w_physics, st.global_step)
+
     finally:
         writer.close()
 
+    
     os.makedirs("checkpoints", exist_ok=True)
     physics_tag = "none" if physics_fn is None else physics_name
     ckpt_out = f"checkpoints/unet3d_SMALL_latent_lat64_phys={physics_tag}.pt"

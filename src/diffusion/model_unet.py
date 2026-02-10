@@ -51,16 +51,27 @@ class Unet(nn.Module, DiffusionInterface):
         self.sig_embed = sig_embed
 
         # TODO: LOOK AT THIS
-        #CROSS ATTENTiON
+        #OLD CROSS ATTENTiON
         # --- CROSS ATTENTION (multi-scale ctx tokens) ---
-        self.ctx_dim = ctx_dim
-        self.cond_map_channels = cond_map_channels
+        #self.ctx_dim = ctx_dim
+        #self.cond_map_channels = cond_map_channels
 
         # project cond map channels -> ctx_dim
-        self.cond_map_proj = nn.Conv3d(cond_map_channels, ctx_dim, kernel_size=1)
+        #self.cond_map_proj = nn.Conv3d(cond_map_channels, ctx_dim, kernel_size=1)
 
         # which U-Net resolutions will use cross-attn?
         # include bottleneck res too (if you apply cross-attn there)
+        #bottleneck_res = in_dim // (2 ** (len(channels) - 1))
+        #self.ctx_resolutions = sorted(set(attn_resolutions + [bottleneck_res]))
+
+        # per-resolution positional encoding for ctx grids
+        #self.ctx_pos = nn.ModuleDict({
+        #    str(r): PositionalEncoding(ctx_dim, r, r) for r in self.ctx_resolutions
+        #})
+
+        # --- NEW CROSS ATTENTION (multi-scale ctx tokens) ---
+        self.ctx_dim = ctx_dim
+
         bottleneck_res = in_dim // (2 ** (len(channels) - 1))
         self.ctx_resolutions = sorted(set(attn_resolutions + [bottleneck_res]))
 
@@ -68,6 +79,15 @@ class Unet(nn.Module, DiffusionInterface):
         self.ctx_pos = nn.ModuleDict({
             str(r): PositionalEncoding(ctx_dim, r, r) for r in self.ctx_resolutions
         })
+
+        # separate projections (don’t mix semantics immediately)
+        self.k_proj2d     = nn.Conv2d(1, ctx_dim, kernel_size=1)
+        self.bmask_proj2d = nn.Conv2d(1, ctx_dim, kernel_size=1)
+        self.src_proj3d   = nn.Conv3d(1, ctx_dim, kernel_size=1)
+
+        # mix AFTER separate encoders
+        self.ctx_mix = nn.Conv3d(ctx_dim * 3, ctx_dim, kernel_size=1)
+
 
         # start: go from in_ch (this is something from VAE) -> to first layer channels in Unet (channels[0])
         self.conv_in = nn.Conv3d(in_ch, channels[0], kernel_size=(1,3,3), stride=1, padding=(0,1,1))
@@ -194,17 +214,24 @@ class Unet(nn.Module, DiffusionInterface):
             #cond_vec_emb = self.cond_vec_embed(cvec)
             #temb = temb + cond_vec_emb
 
-        ctx_by_res = {}
-        if cond is not None and isinstance(cond, dict) and "maps" in cond:
-            maps = cond["maps"]
-            if not torch.is_tensor(maps):
-                maps = torch.as_tensor(maps)
-            maps = maps.to(device=x.device, dtype=x.dtype)
+        #ctx_by_res = {}
+        #if cond is not None and isinstance(cond, dict) and "maps" in cond:
+        #    maps = cond["maps"]
+        #    if not torch.is_tensor(maps):
+        #        maps = torch.as_tensor(maps)
+        #    maps = maps.to(device=x.device, dtype=x.dtype)
+#
+        #    assert maps.ndim == 5 and maps.shape[0] == B and maps.shape[1] == self.cond_map_channels, (
+        #        f"cond['maps'] must have shape (B, Cc, T, H, W) with B={B} and Cc={self.cond_map_channels}, got {tuple(maps.shape)}"
+        #    )
+        #    ctx_by_res = self._build_ctx_tokens(maps)
 
-            assert maps.ndim == 5 and maps.shape[0] == B and maps.shape[1] == self.cond_map_channels, (
-                f"cond['maps'] must have shape (B, Cc, T, H, W) with B={B} and Cc={self.cond_map_channels}, got {tuple(maps.shape)}"
-            )
-            ctx_by_res = self._build_ctx_tokens(maps)
+        ctx_by_res = {}
+        if cond is not None and isinstance(cond, dict):
+            k = cond["k"].to(device=x.device, dtype=x.dtype)             # (B,1,H,W)
+            bmask = cond["bmask"].to(device=x.device, dtype=x.dtype)     # (B,1,H,W)
+            source = cond["source"].to(device=x.device, dtype=x.dtype)   # (B,1,T,H,W)
+            ctx_by_res = self._build_ctx_tokens(k=k, bmask=bmask, source=source)
 
         # start
         h = self.conv_in(x)
@@ -260,21 +287,67 @@ class Unet(nn.Module, DiffusionInterface):
         x = x.reshape(B, T, D, target_res, target_res).permute(0, 2, 1, 3, 4)
         return x
 
-    def _build_ctx_tokens(self, maps: torch.Tensor) -> dict[int, torch.Tensor]:
-        """
-        maps: (B, Cc, T, H, W) (full-res, e.g. 128x128)
-        returns dict: res -> ctx_tokens (B, N, ctx_dim) where N = T*res*res
-        """
-        # project channels first at full res
-        m = self.cond_map_proj(maps)  # (B, ctx_dim, T, H, W)
+    #def _build_ctx_tokens(self, maps: torch.Tensor) -> dict[int, torch.Tensor]:
+    #    """
+    #    maps: (B, Cc, T, H, W) (full-res, e.g. 128x128)
+    #    returns dict: res -> ctx_tokens (B, N, ctx_dim) where N = T*res*res
+    #    """
+    #    # project channels first at full res
+    #    m = self.cond_map_proj(maps)  # (B, ctx_dim, T, H, W)
+#
+    #    ctx_by_res = {}
+    #    for r in self.ctx_resolutions:
+    #        mr = self._ctx_downsample(m, r)              # (B, ctx_dim, T, r, r)
+    #        mr = self.ctx_pos[str(r)](mr)                # add learned pos enc at that r
+    #        ctx = rearrange(mr, "b d t h w -> b (t h w) d")
+    #        ctx_by_res[r] = ctx
+    #    return ctx_by_res
 
+    def _build_ctx_tokens(self, *, k: torch.Tensor, bmask: torch.Tensor, source: torch.Tensor) -> dict[int, torch.Tensor]:
+        # k:     (B,1,H,W)     static
+        # bmask: (B,1,H,W)     static
+        # source:(B,1,T,H,W)   dynamic
         ctx_by_res = {}
+        B, _, T, H, W = source.shape
+
         for r in self.ctx_resolutions:
-            mr = self._ctx_downsample(m, r)              # (B, ctx_dim, T, r, r)
-            mr = self.ctx_pos[str(r)](mr)                # add learned pos enc at that r
-            ctx = rearrange(mr, "b d t h w -> b (t h w) d")
-            ctx_by_res[r] = ctx
+            k_r = self._ds_area_2d(k, r)         # (B,1,r,r)
+            b_r = self._ds_bmask_2d(bmask, r)    # (B,1,r,r)
+            s_r = self._ds_area_3d_time_as_batch(source, r).clamp(0.0, 1.0)  # (B,1,T,r,r)
+
+            k_feat = self.k_proj2d(k_r)          # (B,ctx_dim,r,r)
+            b_feat = self.bmask_proj2d(b_r)      # (B,ctx_dim,r,r)
+            s_feat = self.src_proj3d(s_r)        # (B,ctx_dim,T,r,r)
+
+            k_feat = k_feat[:, :, None].expand(-1, -1, T, -1, -1)
+            b_feat = b_feat[:, :, None].expand(-1, -1, T, -1, -1)
+
+            m = self.ctx_mix(torch.cat([s_feat, k_feat, b_feat], dim=1))  # (B,ctx_dim,T,r,r)
+            m = self.ctx_pos[str(r)](m)
+
+            ctx_by_res[r] = rearrange(m, "b d t h w -> b (t h w) d")       # (B, T*r*r, ctx_dim)
+
         return ctx_by_res
+
+    def _ds_area_2d(self, x: torch.Tensor, r: int) -> torch.Tensor:
+        # x: (B,1,H,W) -> (B,1,r,r)
+        return F.interpolate(x, size=(r, r), mode="area")
+
+    def _ds_bmask_2d(self, x: torch.Tensor, r: int) -> torch.Tensor:
+        # x: (B,1,H,W) binary-ish. Prefer max-pool when divisible; else nearest.
+        B, C, H, W = x.shape
+        if H % r == 0 and W % r == 0:
+            fh, fw = H // r, W // r
+            return F.max_pool2d(x, kernel_size=(fh, fw), stride=(fh, fw))
+        return F.interpolate(x, size=(r, r), mode="nearest")
+
+    def _ds_area_3d_time_as_batch(self, x: torch.Tensor, r: int) -> torch.Tensor:
+        # x: (B,1,T,H,W) -> (B,1,T,r,r)
+        B, C, T, H, W = x.shape
+        y = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        y = F.interpolate(y, size=(r, r), mode="area")
+        y = y.reshape(B, T, C, r, r).permute(0, 2, 1, 3, 4)
+        return y
 
     def _pick_ctx(self, ctx_by_res: dict[int, torch.Tensor], curr_res: int) -> torch.Tensor | None:
         if not ctx_by_res:
