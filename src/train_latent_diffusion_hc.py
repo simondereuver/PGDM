@@ -1,12 +1,14 @@
+# src/train_latent_diffusion_hc.py
 import os
 import numpy as np
 import torch
-import torch.multiprocessing as mp
 from accelerate import Accelerator
 from datetime import datetime
 from torch.utils.tensorboard import SummaryWriter
+from torch.utils.data import DataLoader, Subset
 
-from src.data.hc_dataloader import load_or_generate_heat_flux, ldm_dataloader
+from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, collate_fn
+from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
@@ -14,74 +16,231 @@ from src.diffusion.embeddings import SigmaEmbedderSinCos
 from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 
-def main():
-    # Avoid /dev/shm exhaustion on multi-worker dataloaders
-    #mp.set_sharing_strategy("file_system")
 
+def make_or_load_split_indices(
+    *,
+    n: int,
+    train_frac: float = 0.8,
+    val_frac: float = 0.1,
+    seed: int = 42,
+    save_path: str | None = None,
+):
+    assert 0 < train_frac < 1
+    assert 0 < val_frac < 1
+    assert train_frac + val_frac < 1
+
+    if save_path is not None and os.path.exists(save_path):
+        z = np.load(save_path)
+        return z["train"], z["val"], z["test"]
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n)
+
+    n_train = int(n * train_frac)
+    n_val = int(n * val_frac)
+    idx_train = perm[:n_train]
+    idx_val = perm[n_train:n_train + n_val]
+    idx_test = perm[n_train + n_val:]
+
+    if save_path is not None:
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        np.savez(save_path, train=idx_train, val=idx_val, test=idx_test)
+
+    return idx_train, idx_val, idx_test
+
+
+def load_scaler_from_vae_ckpt(ckpt: dict) -> tuple[FluxScaler, dict]:
+    """
+    Returns:
+      scaler: FluxScaler(mode, scale, eps)
+      meta:   dict with fields for logging/saving
+
+    Expected NEW keys (from updated VAE training):
+      - flux_scale
+      - flux_transform_mode   ("asinh"|"linear"|"std")
+      - scale_est_mode        ("std"|"p99")  (optional)
+      - flux_scaler_eps       (optional)
+
+    Old checkpoints might contain:
+      - flux_scale
+      - flux_scale_mode       (fallback)
+    """
+    if "flux_scale" not in ckpt:
+        raise KeyError("VAE checkpoint missing 'flux_scale'")
+
+    flux_scale = float(ckpt["flux_scale"])
+
+    flux_transform_mode = ckpt.get("flux_transform_mode", None)
+    if flux_transform_mode is None:
+        flux_transform_mode = ckpt.get("flux_scale_mode", "std")
+    flux_transform_mode = str(flux_transform_mode).lower()
+
+    scale_est_mode = ckpt.get("scale_est_mode", ckpt.get("flux_scale_est_mode", None))
+    if scale_est_mode is None:
+        scale_est_mode = "std"
+    scale_est_mode = str(scale_est_mode).lower()
+
+    flux_scaler_eps = float(ckpt.get("flux_scaler_eps", 1e-12))
+
+    scaler = FluxScaler(mode=flux_transform_mode, scale=flux_scale, eps=flux_scaler_eps)
+    meta = {
+        "flux_scale": flux_scale,
+        "flux_transform_mode": flux_transform_mode,
+        "scale_est_mode": scale_est_mode,
+        "flux_scaler_eps": flux_scaler_eps,
+    }
+    return scaler, meta
+
+
+def make_subset_loader(
+    base_ds,
+    indices: np.ndarray,
+    *,
+    batch_size: int,
+    num_workers: int,
+    shuffle: bool,
+    drop_last: bool,
+):
+    subset = Subset(base_ds, indices.tolist())
+    dl = DataLoader(
+        subset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=drop_last,
+        persistent_workers=(num_workers > 0),
+        prefetch_factor=4 if num_workers > 0 else None,
+        collate_fn=collate_fn,
+    )
+    return subset, dl
+
+
+def main():
+    # -------------------
     # Data config
+    # -------------------
     H = W = 128
     T = 32
     B = 4096
-    train_B = 4096
+    train_B = 4096  # subset if desired
 
-    # MUST match VAE training
-    CLIP = 10.0
+    # Split config
+    TRAIN_FRAC = 0.8
+    VAL_FRAC = 0.1
+    SPLIT_SEED = 42
 
     raw_flux, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
 
-    # Subset, depending on how many samples we want to train on
+    # Optional subset (still memmap-backed)
     raw_flux = raw_flux[:train_B]
     params_list = params_list[:train_B]
 
-    vae_ckpt = "checkpoints/vae3d_heat_flux_lat64.pt"
+    # Persistent split file (so LDM/val/test are stable across runs)
+    split_path = os.path.join(
+        "data",
+        "heat_conduction",
+        "splits",
+        f"splits_{H}x{W}_T{T}_B{train_B}_seed{SPLIT_SEED}.npz",
+    )
+    idx_train, idx_val, idx_test = make_or_load_split_indices(
+        n=train_B,
+        train_frac=TRAIN_FRAC,
+        val_frac=VAL_FRAC,
+        seed=SPLIT_SEED,
+        save_path=split_path,
+    )
+    print(f"[Split] train={len(idx_train)} val={len(idx_val)} test={len(idx_test)}")
+    print(f"[Split] path={split_path}")
+
+    # -------------------
+    # Load VAE + scaler meta (MUST match VAE training)
+    # -------------------
+    vae_ckpt = "checkpoints/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
-    flux_scale = float(ckpt["flux_scale"])
-    flux_scale_mode = ckpt.get("flux_scale_mode", "std")
-    print(f"[VAE ckpt] flux_scale={flux_scale:.6e} mode={flux_scale_mode} clip={CLIP}")
 
-    # Quick sanity check
-    #print(f"[Flux] raw min/max/std: {raw_flux.min():.3e} {raw_flux.max():.3e} {raw_flux.std():.3e}")
+    scaler, scaler_meta = load_scaler_from_vae_ckpt(ckpt)
 
+    flux_scale = scaler_meta["flux_scale"]
+    flux_transform_mode = scaler_meta["flux_transform_mode"]
+    flux_scaler_eps = scaler_meta["flux_scaler_eps"]
+
+    print(
+        "[VAE ckpt] "
+        f"flux_scale={flux_scale:.6e} "
+        f"transform_mode={flux_transform_mode} "
+        f"scale_est={scaler_meta['scale_est_mode']} "
+        f"eps={flux_scaler_eps:.1e}"
+    )
+
+    # -------------------
+    # Device / perf knobs
+    # -------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Using device:", device)
-    print("num gpu available", torch.cuda.device_count())
+    print("num gpu available:", torch.cuda.device_count())
 
-    # Backend speed knobs
     torch.backends.cudnn.benchmark = True
     if torch.cuda.is_available():
         try:
             torch.backends.cuda.matmul.allow_tf32 = True
-            print("Enabled TF32 for matmul")
-        except AttributeError:
-            print("allow_tf32 not supported on this CUDA version")
+            torch.backends.cudnn.allow_tf32 = True
+            print("Enabled TF32 for matmul/cudnn")
+        except Exception:
             pass
 
+    # -------------------
+    # Build VAE (frozen)
+    # -------------------
     vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
     vae.load_state_dict(ckpt["state_dict"])
     vae.eval()
     for p in vae.parameters():
         p.requires_grad_(False)
 
-    # Dataset / Loader
+    # -------------------
+    # Dataset + split loaders
+    # -------------------
     batch_size = 16
-    num_workers = 8  # tune dataloader throughput
+    num_workers = 0 if os.name == "nt" else 8  # Windows-safe
 
-    ds, dl = ldm_dataloader(
+    # IMPORTANT: LDMDataset applies scaler.forward_np() (asinh/linear/std) with NO clipping
+    base_ds = LDMDataset(
         raw_flux=raw_flux,
         params_list=params_list,
-        flux_scale=flux_scale,
-        clip=CLIP,
+        scaler=scaler,
         T=T,
         H=H,
         W=W,
+    )
+
+    train_ds, train_dl = make_subset_loader(
+        base_ds, idx_train,
         batch_size=batch_size,
         num_workers=num_workers,
         shuffle=True,
+        drop_last=True,
+    )
+    val_ds, val_dl = make_subset_loader(
+        base_ds, idx_val,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        shuffle=False,
+        drop_last=False,
+    )
+    test_ds, test_dl = make_subset_loader(
+        base_ds, idx_test,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        shuffle=False,
+        drop_last=False,
     )
 
+    # -------------------
     # UNet on latents
-    H_lat = H // 4  # because VAE downsamples 2 times (stride 2 each): 128 -> 64 -> 32
+    # -------------------
+    H_lat = H // 4  # VAE downsamples twice: 128 -> 64 -> 32
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
 
@@ -93,7 +252,7 @@ def main():
         temb_ch=temb_ch,
         sig_embed=sig_embed,
         channels=[64, 128, 256, 256],
-        attn_resolutions= [16,8],#[16, 8],
+        attn_resolutions=[16, 8],
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=3,
@@ -101,47 +260,32 @@ def main():
 
     schedule = ScheduleLogLinear(N=1000, sigma_min=0.02, sigma_max=10.0)
 
-    ## Preprocess: encode x0 -> mu latents (on the fly, per batch)
+    # -------------------
+    # Preprocess: encode x0 -> mu latents (on the fly)
+    # -------------------
     def preprocess_batch(batch, device_):
-        x0_flux_norm, cond = batch
-        x0_flux_norm = x0_flux_norm.to(device_, non_blocking=True)
+        x0_flux_trans, cond = batch  # x0 already TRANSFORMED by dataset
+        x0_flux_trans = x0_flux_trans.to(device_, non_blocking=True)
 
         if isinstance(cond, dict):
-            cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}  # maps stays 128x128
+            cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
 
         with torch.no_grad():
-            mu, _logvar = vae.encoder(x0_flux_norm)  # (B,64,T,32,32)
+            mu, _logvar = vae.encoder(x0_flux_trans)  # (B,64,T,32,32)
         return mu, cond
 
-    #def preprocess_batch(batch, device_):
-    #    x0_flux_norm, cond = batch
-    #    x0_flux_norm = x0_flux_norm.to(device_, non_blocking=True)
-#
-    #    if isinstance(cond, dict):
-    #        cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
-#
-    #    # Downsample cond maps to latent resolution (32x32)
-    #    if cond is not None and "maps" in cond:
-    #        cond["maps"] = downsample_cond_maps(cond["maps"], factor=4)
-#
-    #    with torch.no_grad():
-    #        mu, _logvar = vae.encoder(x0_flux_norm)  # (B,64,T,32,32)
-    #    return mu, cond
-
-    # Training loop
-    accelerator = Accelerator(
-        mixed_precision='fp16',
-        gradient_accumulation_steps=2,
-    )
-
+    # -------------------
+    # Training setup
+    # -------------------
+    accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=2)
     epochs = 150
-    #physics loss, comment/uncomment to enable/disable
-    #physics_fn = None
-    
+
     physics_fn = hc_physics_loss(
         decoder=vae.decoder,
         flux_scale=flux_scale,
-        clip=CLIP,
+        flux_transform_mode=flux_transform_mode,  # critical for asinh
+        flux_scaler_eps=flux_scaler_eps,
+        clip=None,  # keep None for physical fidelity
         dx=1.0,
         w_bc=1.0,
         w_div=0.1,
@@ -156,12 +300,12 @@ def main():
         spec_use_ratio=False,
     )
 
+    loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
+    physics_name = "hc_loss"
 
-    loss_cfg = LossConfig(w_data=1.0, w_physics=0.0 if physics_fn is None else 0.1)
-
-    physics_name = "hc_loss" if physics_fn is not None else "none"
-
+    # -------------------
     # Logging
+    # -------------------
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = os.path.join("runs", "dm", run_id)
     os.makedirs(log_dir, exist_ok=True)
@@ -171,64 +315,47 @@ def main():
         "hparams",
         (
             f"H={H}, W={W}, T={T}, B={B}, train_B={train_B}, "
-            f"batch_size={batch_size}, num_workers={num_workers}, clip={CLIP}, "
-            f"flux_scale={flux_scale:.6e}, flux_scale_mode={flux_scale_mode}, "
-            f"physics_loss={physics_name if physics_fn is not None else 'none'}, "
-            f"w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, epochs={epochs}"
+            f"split=({len(idx_train)}/{len(idx_val)}/{len(idx_test)}), seed={SPLIT_SEED}, "
+            f"batch_size={batch_size}, num_workers={num_workers}, "
+            f"flux_scale={flux_scale:.6e}, transform_mode={flux_transform_mode}, eps={flux_scaler_eps:.1e}, "
+            f"physics_loss={physics_name}, w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, "
+            f"epochs={epochs}"
         ),
     )
-    MAX_W = 0.2     # final physics weight (matches your loss_cfg w_physics target)
-    WARMUP = 50     # epochs with 0 physics
-    RAMP = 50       # epochs to ramp from 0 -> MAX_W
+
+    # Physics ramp (optional, keep as you had)
+    loss_cfg.w_physics = 0.0
+    MAX_W = 0.1
+    WARMUP = 50
+    RAMP = 40
 
     def phys_w(epoch: int) -> float:
         if epoch < WARMUP:
             return 0.0
         if epoch < WARMUP + RAMP:
-            # linear ramp
             return MAX_W * (epoch - WARMUP + 1) / RAMP
         return MAX_W
 
+    steps_per_epoch = len(train_dl)
+    batch_seen = 0
+
+    loss_cfg.w_physics = phys_w(0)
+    writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
+
+    # -------------------
+    # Training loop (TRAIN ONLY)
+    # -------------------
     loop = training_loop(
-        loader=dl,
+        loader=train_dl,
         model=model,
         schedule=schedule,
         epochs=epochs,
-        lr=1e-4, # test 3e-5 later, first compare 1e-4 with new fixes
+        lr=1e-4,
         preprocess_batch=preprocess_batch,
-        accelerator=accelerator, 
+        accelerator=accelerator,
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
     )
-
-    #try:
-    #    for _step, st in enumerate(loop, start=1):
-    #        writer.add_scalar("train/loss_total", float(st.loss.detach().cpu()), st.global_step)
-    #        writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
-    #        writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
-    #finally:
-    #    writer.close()
-    # Start at 0, we will ramp this ourselves
-    loss_cfg.w_physics = 0.0
-
-    MAX_W = 0.1     # final physics weight multiplier (this multiplies your bc/div/spec internal weights)
-    WARMUP = 50     # epochs with 0 physics
-    RAMP = 40       # epochs to ramp from 0 -> MAX_W
-
-    def phys_w(epoch: int) -> float:
-        if epoch < WARMUP:
-            return 0.0
-        if epoch < WARMUP + RAMP:
-            # linear ramp from 0 to MAX_W over RAMP epochs
-            return MAX_W * (epoch - WARMUP + 1) / RAMP
-        return MAX_W
-
-    steps_per_epoch = len(dl)  # batches per epoch
-    batch_seen = 0
-
-    # epoch 0 weight (applies immediately)
-    loss_cfg.w_physics = phys_w(0)
-    writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
 
     try:
         for st in loop:
@@ -237,8 +364,6 @@ def main():
             writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
 
             batch_seen += 1
-
-            # end of epoch -> set next epoch's weight now
             if (batch_seen % steps_per_epoch) == 0:
                 next_epoch = batch_seen // steps_per_epoch
                 loss_cfg.w_physics = phys_w(next_epoch)
@@ -247,21 +372,34 @@ def main():
     finally:
         writer.close()
 
-    
+    # -------------------
+    # Save DM checkpoint (include scaler + split!)
+    # -------------------
     os.makedirs("checkpoints", exist_ok=True)
-    physics_tag = "none" if physics_fn is None else physics_name
-    ckpt_out = f"checkpoints/unet3d_SMALL_latent_lat64_phys={physics_tag}.pt"
+    ckpt_out = f"checkpoints/unet3d_latent_lat64_phys={physics_name}_{run_id}.pt"
+
     torch.save(
         {
             "state_dict": model.state_dict(),
-            "flux_scale": float(flux_scale),
-            "flux_scale_mode": flux_scale_mode,
             "vae_ckpt": vae_ckpt,
-            "clip": float(CLIP),
+            "flux_scaler": scaler_meta,   # everything needed to recreate FluxScaler later
+            "split": {
+                "path": split_path,
+                "seed": SPLIT_SEED,
+                "train_frac": TRAIN_FRAC,
+                "val_frac": VAL_FRAC,
+                "n": train_B,
+            },
+            "H": int(H),
+            "W": int(W),
+            "T": int(T),
+            "schedule": {"type": "loglinear", "N": 1000, "sigma_min": 0.02, "sigma_max": 10.0},
         },
         ckpt_out,
     )
     print("Saved:", ckpt_out)
+    print(f"[Note] val_dl and test_dl are ready for evaluation scripts.")
+
 
 if __name__ == "__main__":
     main()

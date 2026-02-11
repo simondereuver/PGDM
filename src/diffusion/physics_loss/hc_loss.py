@@ -1,6 +1,5 @@
 # src/diffusion/physics_loss/hc_loss.py
 import torch
-import torch.nn.functional as F
 from torch.amp import autocast
 
 
@@ -8,9 +7,35 @@ from torch.amp import autocast
 # Helpers
 # -------------------------
 def _soft_clip(x: torch.Tensor, clip: float) -> torch.Tensor:
-    # Smooth alternative to clamp; keeps gradients nicer near limits.
+    """Smooth alternative to clamp; keeps gradients nicer near limits."""
     c = float(clip)
     return c * torch.tanh(x / c)
+
+
+def _inverse_flux_transform(
+    flux_trans: torch.Tensor,
+    *,
+    mode: str,
+    scale: float,
+    eps: float,
+) -> torch.Tensor:
+    """
+    Invert the transform used for VAE/dataloader scaling.
+
+    flux_trans: (B,2,T,H,W) in transformed space (what VAE was trained to output)
+    returns:    (B,2,T,H,W) in physical units
+    """
+    m = str(mode).lower()
+    denom = float(scale) + float(eps)
+
+    if m in {"linear", "std"}:
+        # forward: x / denom  => inverse: y * denom
+        return flux_trans * denom
+    elif m == "asinh":
+        # forward: asinh(x / denom) => inverse: sinh(y) * denom
+        return torch.sinh(flux_trans) * denom
+    else:
+        raise ValueError(f"Unknown flux_transform_mode: {mode} (use 'asinh'|'linear'|'std')")
 
 
 # -------------------------
@@ -19,19 +44,19 @@ def _soft_clip(x: torch.Tensor, clip: float) -> torch.Tensor:
 def _bc_loss_outer(flux: torch.Tensor, band: int = 1) -> torch.Tensor:
     """
     Penalize normal component of flux on outer boundary.
-    flux: (B,2,T,H,W) where channels 0,1 are (qx,qy)
+    flux: (B,2,T,H,W) where channels 0,1 are (qx,qy) in PHYSICAL units
     """
     f = flux.float()
     qx, qy = f[:, 0], f[:, 1]  # (B,T,H,W)
     b = max(1, int(band))
 
     # top/bottom => normal is ±y => penalize qy
-    top    = (qy[:, :, :b, :] ** 2).mean()
+    top = (qy[:, :, :b, :] ** 2).mean()
     bottom = (qy[:, :, -b:, :] ** 2).mean()
 
     # left/right => normal is ±x => penalize qx
-    left   = (qx[:, :, :, :b] ** 2).mean()
-    right  = (qx[:, :, :, -b:] ** 2).mean()
+    left = (qx[:, :, :, :b] ** 2).mean()
+    right = (qx[:, :, :, -b:] ** 2).mean()
 
     return top + bottom + left + right
 
@@ -43,7 +68,7 @@ def _div_loss_centered(flux: torch.Tensor, dx: float, mask: torch.Tensor | None 
     """
     Centered divergence on interior:
       div = dqx/dx + dqy/dy computed on (1:-1,1:-1)
-    flux: (B,2,T,H,W)
+    flux: (B,2,T,H,W) in PHYSICAL units
     mask:
       - None, or
       - (B,1,H,W) or (B,H,W) or (B,T,H,W)
@@ -87,9 +112,9 @@ def _spec_loss_fft(
 ) -> torch.Tensor:
     """
     Penalize weighted high-frequency energy of the flux.
-    Returns a scalar.
+    flux: (B,2,T,H,W) in PHYSICAL units
     """
-    f = flux.float()  # (B,2,T,H,W)
+    f = flux.float()
     B, C, T, H, W = f.shape
 
     Fk = torch.fft.rfft2(f, dim=(-2, -1), norm="ortho")
@@ -106,8 +131,7 @@ def _spec_loss_fft(
     w = (r_norm ** float(hf_power)) * hf_mask
     w = w[None, None, None, :, :]  # (1,1,1,H,W//2+1)
 
-    # per-sample energies (B,)
-    hf_energy = (P * w).mean(dim=(1, 2, 3, 4))
+    hf_energy = (P * w).mean(dim=(1, 2, 3, 4))  # (B,)
     if use_ratio:
         total_energy = P.mean(dim=(1, 2, 3, 4)).clamp_min(eps)
         out = hf_energy / total_energy
@@ -120,9 +144,6 @@ def _spec_loss_fft(
     return out.mean()
 
 
-# -----------------------------
-# Optional smoothness proxy loss
-# -----------------------------
 def _smooth_loss(flux: torch.Tensor) -> torch.Tensor:
     f = flux.float()
     dW = f[..., 1:] - f[..., :-1]
@@ -137,9 +158,10 @@ def hc_physics_loss(
     decoder,
     flux_scale: float,
     *,
+    flux_transform_mode: str = "std",
+    flux_scaler_eps: float = 1e-12,
     dx: float = 1.0,
-    clip: float | None = None,
-    # weights inside the physics term
+    clip: float | None = None,  # debug-only safety valve (keep None for physical fidelity)
     w_bc: float = 1.0,
     w_div: float = 0.1,
     w_spec: float = 0.0,
@@ -151,21 +173,21 @@ def hc_physics_loss(
     spec_use_log1p: bool = True,
     decode_fp32: bool = True,
     latent_clip: float | None = 3.0,
-    latent_soft_clip: bool = True,   # prefer soft clip
+    latent_soft_clip: bool = True,
     debug_nan: bool = True,
-    # how to handle divergence masking:
-    # - "none": no mask (recommended if only outer boundary exists)
-    # - "invert_bmask": uses (1 - bmask) as interior mask
     div_mask_mode: str = "invert_bmask",
 ):
     """
     Returns physics_loss_fn(x0_hat_latent, cond) -> scalar.
 
-    Notes:
-    - Boundary compliance matches paper concept: normal flux ~ 0 on rigid boundaries. :contentReference[oaicite:4]{index=4}
-    - Divergence penalty is a generic prior from the paper's guidance form, but for heat flux
-      div(q) is not strictly 0 when sources/∂tT exist — keep weight small if used. :contentReference[oaicite:5]{index=5}
+    Key point:
+      - decoder(latent) outputs FLUX IN TRANSFORMED SPACE (same as VAE training targets),
+        so we MUST invert that transform to PHYSICAL units before computing physics.
     """
+
+    mode = str(flux_transform_mode).lower()
+    scale = float(flux_scale)
+    eps = float(flux_scaler_eps)
 
     def physics_loss_fn(x0_hat_latent: torch.Tensor, cond: dict) -> torch.Tensor:
         # ---- keep x0_hat within VAE latent support (prevents decoder blowups -> NaNs) ----
@@ -175,32 +197,34 @@ def hc_physics_loss(
             else:
                 x0_hat_latent = x0_hat_latent.clamp(-float(latent_clip), float(latent_clip))
 
-        # ---- decode with grads (fp32 decode is a big stability win under fp16 training) ----
+        # ---- decode with grads ----
         dev_type = "cuda" if x0_hat_latent.is_cuda else "cpu"
         if decode_fp32:
             with autocast(device_type=dev_type, enabled=False):
-                flux_norm = decoder(x0_hat_latent.float())
+                flux_trans = decoder(x0_hat_latent.float())  # (B,out_ch,T,H,W) in transformed space
         else:
             with autocast(device_type=dev_type, enabled=(dev_type == "cuda")):
-                flux_norm = decoder(x0_hat_latent)
+                flux_trans = decoder(x0_hat_latent)
 
-        # keep only (qx,qy)
-        flux = flux_norm[:, :2].float() * float(flux_scale)
+        # keep only (qx,qy) transformed channels
+        flux_trans = flux_trans[:, :2].float()  # (B,2,T,H,W)
 
-        # clamp physical flux magnitude BEFORE FFT to avoid huge spectra
+        # ---- invert transform to physical units (CRITICAL for asinh) ----
+        flux = _inverse_flux_transform(flux_trans, mode=mode, scale=scale, eps=eps).float()
+
+        # optional debug clamp (breaks physical fidelity if enabled)
         if clip is not None:
             flux = flux.clamp(-float(clip), float(clip))
 
-        # ---- build divergence mask if requested ----
-        bmask = cond.get("bmask", None)  # your current: (B,1,H,W) boundary=1, interior=0
+        # ---- divergence mask ----
+        bmask = cond.get("bmask", None)  # (B,1,H,W) boundary=1, interior=0
         div_mask = None
         if div_mask_mode == "invert_bmask" and bmask is not None:
-            # interior=1, boundary=0
             div_mask = (1.0 - bmask.float()).clamp(0.0, 1.0)
         elif div_mask_mode == "none":
             div_mask = None
 
-        # ---- compute losses ----
+        # ---- losses ----
         L = flux.sum() * 0.0
 
         if w_bc > 0:
@@ -222,7 +246,6 @@ def hc_physics_loss(
             L = L + w_smooth * _smooth_loss(flux)
 
         if debug_nan and (not torch.isfinite(L)):
-            # component-wise debug (detach for safe printing)
             Lbc = _bc_loss_outer(flux, band=band).detach()
             Ldv = _div_loss_centered(flux, dx=dx, mask=div_mask).detach() if w_div > 0 else Lbc.new_tensor(0.0)
             Lsp = _spec_loss_fft(
@@ -235,7 +258,7 @@ def hc_physics_loss(
 
             raise RuntimeError(
                 f"NaN/Inf physics: bc={float(Lbc):.3e} div={float(Ldv):.3e} spec={float(Lsp):.3e} "
-                f"flux_norm finite={torch.isfinite(flux_norm).all().item()}"
+                f"flux_trans finite={torch.isfinite(flux_trans).all().item()}"
             )
 
         return L

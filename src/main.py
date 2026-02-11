@@ -1,126 +1,224 @@
-"""
-CLI entrypoint for running the PGDM pipeline on a chosen physics task.
-Usage:
-  python -m src.main --task navier_stokes
-  python -m src.main --task heat_conduction
-"""
-from __future__ import annotations
-
 import argparse
-from pprint import pprint
+import pickle
+import numpy as np
 
-from src.pipeline import PipelineConfig, DataGenerationConfig, available_tasks, run_pipeline
-from src.SR.pysr_wrapper import SymbolicRegressionConfig
+# --- v2 params + v3 solver imports ---
+from src.equations.heat_conduction.params_dm_v2 import (
+    sample_params_random,
+    compute_dt_global,
+    K_MAX_ALLOWED,
+)
+
+# Your solver file name in the paste is "solver_dm_v3.py".
+# If you actually named it solver_dm_v2.py, just change this import.
+from src.equations.heat_conduction.solver_dm_v2 import generate_heat_conduction_data
+
+
+from src.SR.GPLearn.gplearn_functions import gp_learn_heat_flux_gp
+from src.SR.DEAP.SR_fuctions import deap_learn_heat_flux_gp
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run PGDM pipeline for a physics task")
+    parser = argparse.ArgumentParser(description="Run heat conduction pipeline with v2 params + v3 solver")
 
-    # Task selection
-    parser.add_argument("--task", choices=available_tasks(), required=True)
-
-    # Common sim args
+    parser.add_argument("--type", type=str, default="heat")
     parser.add_argument("--timesteps", type=int, default=64)
-    parser.add_argument("--grid", type=int, default=64, help="Grid resolution (square)")
-    parser.add_argument("--duration", type=float, default=1.0)
+    parser.add_argument("--grid", type=int, default=128, help="Grid resolution (square)")
     parser.add_argument("--seed", type=int, default=0)
 
-    # Navier–Stokes-only
-    parser.add_argument("--reynolds", type=float, default=200.0)
-    parser.add_argument("--noise-std", type=float, default=0.0)
+    # Number of independent simulations (batch size)
+    parser.add_argument("--samples", type=int, default=1)
 
-    # Heat-only
-    parser.add_argument("--rho-cp", type=float, default=1.0)
-    parser.add_argument("--no-source", action="store_true", help="Disable source channel in heat conduction")
+    # Desired spacing between SAVED frames (physical time)
+    parser.add_argument("--dt_saved", type=float, default=1.0)
 
-    # SR args
-    parser.add_argument("--sr-output-idx", type=int, default=0)
-    parser.add_argument("--sr-test-size", type=float, default=0.2)
-    parser.add_argument("--sr-random-state", type=int, default=0)
+    # Ranges for sampling (optional overrides)
+    parser.add_argument("--init_heat_min", type=float, default=100.0)
+    parser.add_argument("--init_heat_max", type=float, default=500.0)
+    parser.add_argument("--base_temp_min", type=float, default=0.0)
+    parser.add_argument("--base_temp_max", type=float, default=300.0)
 
-    # PySR model args (mapped into cfg.model_kwargs)
-    parser.add_argument("--sr-iterations", type=int, default=200)
-    parser.add_argument("--sr-populations", type=int, default=20)
-    parser.add_argument("--sr-maxsize", type=int, default=16)
-    parser.add_argument("--sr-verbosity", type=int, default=1)
+    # If you want to disable k blobs sometimes
+    parser.add_argument("--allow_k_blob", action="store_true", default=True)
 
     return parser.parse_args()
 
 
-def main() -> None:
+def build_params_list_v2(
+    Nx: int,
+    Ny: int,
+    seed: int,
+    n_samples: int,
+    desired_dt_saved: float,
+    init_heat_range,
+    base_temp_range,
+    allow_k_blob: bool,
+):
+    """
+    Create params_list in the v2/v3 convention:
+      - temp, k, blob are (Ny, Nx)
+      - dt is internal stable timestep
+      - save_every chosen so dt_saved ~= desired_dt_saved
+    """
+    dx = 1.0
+
+    # Stable INTERNAL dt based on worst-case k
+    dt_internal = compute_dt_global(dx, K_MAX_ALLOWED)
+
+    # Choose save_every to approximate desired dt_saved
+    save_every = int(max(1, round(desired_dt_saved / dt_internal)))
+    dt_saved_actual = dt_internal * save_every
+
+    rng = np.random.default_rng(seed)
+    params_list = []
+
+    for _ in range(int(n_samples)):
+        p = sample_params_random(
+            Nx=Nx,
+            Ny=Ny,
+            dx=dx,
+            rng=rng,
+            init_heat_range=init_heat_range,
+            base_temp_range=base_temp_range,
+            allow_k_blob=allow_k_blob,
+            # You can tune these too if you want:
+            # sigma_range=(8.0, 14.0),
+            # blob_norm="sum",
+            # warmup_saved_range=(0, 16),
+        )
+
+        p["dt"] = float(dt_internal)
+        p["save_every"] = int(save_every)
+        p["dt_saved"] = float(dt_saved_actual)  # metadata
+        p["seed"] = int(rng.integers(0, 2**31 - 1))  # per-sample randomness for time profile
+        params_list.append(p)
+
+    return params_list, dx, dt_internal, save_every, dt_saved_actual
+
+
+def compute_source_from_params(params_list, time_steps: int):
+    """
+    Reconstruct the per-frame source field s(x,y,t) for the returned window:
+      source[t] = source_power * a_out[t] * blob
+
+    Returns:
+      final_source: (B, T, Ny, Nx)
+    """
+    sources = []
+    for p in params_list:
+        blob = p["_source_blob"].astype(np.float32)  # (Ny,Nx)
+
+        # v3 solver stores the used time profile window (length == time_steps)
+        a_out = p.get("_a_out", None)
+        if a_out is None:
+            raise RuntimeError("Expected params['_a_out'] to be set by the solver, but it was missing.")
+        a_out = a_out.astype(np.float32)
+        if len(a_out) != time_steps:
+            raise RuntimeError(f"Expected len(_a_out)=={time_steps}, got {len(a_out)}")
+
+        # Source power per unit time (if you didn't set source_power explicitly,
+        # v3 treats init_heat as source_power)
+        source_power = float(p.get("source_power", p.get("init_heat", 0.0)))
+
+        # Build (T,Ny,Nx)
+        s = (source_power * a_out[:, None, None]) * blob[None, :, :]
+        sources.append(s.astype(np.float32))
+
+    return np.stack(sources, axis=0)  # (B,T,Ny,Nx)
+
+
+def main():
     args = parse_args()
+    if args.type != "heat":
+        return None
 
-    grid_shape = (args.grid, args.grid)
+    params_path = "./src/data/HC_Data/heat_params_v2.pkl"
+    data_path = "./src/data/HC_Data/heat_data_v2.pkl"
 
-    # Build task kwargs (these are forwarded into make_*_sequence)
-    task_kwargs: dict = {
-        "timesteps": args.timesteps,
-        "grid_shape": grid_shape,
-        "duration": args.duration,
-        "seed": args.seed,
-    }
+    try:
+        with open(params_path, "rb") as f:
+            params_list = pickle.load(f)
+        with open(data_path, "rb") as f:
+            final_data, flux_data, final_u, final_source = pickle.load(f)
 
-    if args.task == "navier":
-        task_kwargs.update(
-            {
-                "reynolds": args.reynolds,
-                "noise_std": args.noise_std,
-            }
-        )
-    elif args.task == "heat":
-        task_kwargs.update(
-            {
-                "rho_cp": args.rho_cp,
-                "include_source_channel": (not args.no_source),
-            }
-        )
-    elif args.task == "electricity":
-        task_kwargs.update(
-            {
-                "rho_cp": args.rho_cp,
-                "include_source_channel": (not args.no_source),
-            }
+    except FileNotFoundError:
+        # -------------------------
+        # Generate params
+        # -------------------------
+        params_list, dx, dt_internal, save_every, dt_saved_actual = build_params_list_v2(
+            Nx=args.grid,
+            Ny=args.grid,
+            seed=args.seed,
+            n_samples=args.samples,
+            desired_dt_saved=args.dt_saved,
+            init_heat_range=(args.init_heat_min, args.init_heat_max),
+            base_temp_range=(args.base_temp_min, args.base_temp_max),
+            allow_k_blob=args.allow_k_blob,
         )
 
+        print(f"[INFO] internal dt = {dt_internal:.6g}")
+        print(f"[INFO] save_every  = {save_every}")
+        print(f"[INFO] dt_saved    = {dt_saved_actual:.6g} (requested {args.dt_saved})")
 
-    sr_cfg = SymbolicRegressionConfig(
-        output_idx=args.sr_output_idx,
-        test_size=args.sr_test_size,
-        random_state=args.sr_random_state,
-        model_kwargs={
-            "niterations": args.sr_iterations,
-            "populations": args.sr_populations,
-            "maxsize": args.sr_maxsize,
-            "verbosity": args.sr_verbosity,
-        },
-    )
+        # -------------------------
+        # Run solver: get BOTH data and flux
+        # -------------------------
+        final_data, flux_data = generate_heat_conduction_data(
+            params_list=params_list,
+            time_steps=args.timesteps,
+            save_every=save_every,      # solver will also read params["save_every"]
+            return_data=True,
+            return_flux=True,
+            return_flux_faces=False,
+        )
+        # final_data: (B,T,3,Ny,Nx)
+        # flux_data : (B,T,2,Ny,Nx)
 
-    pipe_cfg = PipelineConfig(
-        data=DataGenerationConfig(
-            grid_shape=grid_shape,
-            task_kwargs=task_kwargs,
-        ),
-        sr=sr_cfg,
-    )
+        # Package k like your old "final_u[b][0]"
+        final_u = [[p["k"]] for p in params_list]
 
-    result = run_pipeline(args.task, pipe_cfg)
+        # Reconstruct source per saved frame (B,T,Ny,Nx)
+        final_source = compute_source_from_params(params_list, time_steps=args.timesteps)
 
-    print("\n=== Task ===")
-    print(result.task)
+        # Save cache
+        with open(params_path, "wb") as f:
+            pickle.dump(params_list, f)
+        with open(data_path, "wb") as f:
+            pickle.dump((final_data, flux_data, final_u, final_source), f)
 
-    print("\n=== Force-field metadata ===")
-    seq_meta = dict(result.force_field.metadata.get("sequence_metadata", {}))
-    seq_meta.pop("regression_feature_names", None)  # avoid printing huge feature lists
-    pprint(seq_meta)
+    # -------------------------
+    # Select sample
+    # -------------------------
+    b = 0
+    t = -1
 
-    print("\n=== SR summary ===")
-    if "error" in result.sr_summary:
-        pprint(result.sr_summary)
-        return
+    T     = final_data[b, t, 0]   # (Ny, Nx)
+    T_dot = final_data[b, t, 1]   # (Ny, Nx)
 
-    print(f"test_mse = {result.sr_summary['test_mse']}")
-    print("\nBest equation:")
-    pprint(result.sr_summary["best_equation"])
+    qx = flux_data[b, t, 0]
+    qy = flux_data[b, t, 1]
+
+    # Conductivity
+    k = final_u[b][0]  # (Ny,Nx)
+    k_mat = k if np.ndim(k) == 2 else k * np.ones_like(T)
+
+    # Source at this saved frame
+    source = final_source[b, t]   # (Ny, Nx)
+
+    # dx
+    dx_val = float(params_list[b].get("dx", 1.0))
+
+    # -------------------------
+    # GP discovery: Fourier's law
+    # -------------------------
+    deap_fn = deap_learn_heat_flux_gp(T, params_list[b]["k"], qx, qy, dx_val)
+    print(deap_fn["qx_expression"])
+    print(deap_fn["qy_expression"])
+
+    gp_fn = gp_learn_heat_flux_gp(T, params_list[b]["k"], qx, qy, dx_val)
+    print(gp_fn["qx_expression"])
+    print(gp_fn["qy_expression"])
+    print(gp_fn["q_mse"])
 
 
 if __name__ == "__main__":
