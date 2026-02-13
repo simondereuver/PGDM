@@ -27,7 +27,7 @@ class Unet(nn.Module, DiffusionInterface):
         seq_len: int = 16,                              # temporal dimension size
         sig_embed: nn.Module | None = None,             # e.g. SigmaEmbedderSinCos(temb_ch)
         cond_map_channels: int = 3,
-        ctx_dim: int = 256,
+        ctx_dim: int = 128,
         cond_pool: int = 4,
         patch_size: int = 4,
     ):
@@ -75,10 +75,15 @@ class Unet(nn.Module, DiffusionInterface):
         bottleneck_res = in_dim // (2 ** (len(channels) - 1))
         self.ctx_resolutions = sorted(set(attn_resolutions + [bottleneck_res]))
 
-        # per-resolution positional encoding for ctx grids
+        # per-resolution positional encoding for ctx grids (SPATIAL only)
         self.ctx_pos = nn.ModuleDict({
             str(r): PositionalEncoding(ctx_dim, r, r) for r in self.ctx_resolutions
         })
+
+        # time embedding for ctx (gives tokens time identity)
+        self.seq_len = seq_len
+        self.ctx_time_emb = nn.Embedding(seq_len, ctx_dim)
+        nn.init.normal_(self.ctx_time_emb.weight, std=0.02)
 
         # separate projections (don’t mix semantics immediately)
         self.k_proj2d     = nn.Conv2d(1, ctx_dim, kernel_size=1)
@@ -116,6 +121,7 @@ class Unet(nn.Module, DiffusionInterface):
                     level_blocks.append(SpatialAttnBlock(next_ch, pos_emb=PositionalEncoding(next_ch, curr_res, curr_res)))
                     level_blocks.append(TemporalAttnBlock(next_ch, pos_emb=nn.Embedding(seq_len, next_ch)))
                     level_blocks.append(CrossAttnBlock3D(next_ch, ctx_dim))
+                    print("Adding attention at resolution ", curr_res)
 
             self.down_blocks.append(level_blocks)
             curr_ch = next_ch
@@ -259,6 +265,8 @@ class Unet(nn.Module, DiffusionInterface):
             if ctx is not None:
                 h = self.mid_cross_attn(h, ctx)
         h = self.mid2(h, temb)
+        #if ctx_by_res:
+        #    print("ctx resolutions:", sorted(ctx_by_res.keys()), "curr_res:", h.shape[-1], "ctx shape:", self._pick_ctx(ctx_by_res, h.shape[-1]).shape, "Non empty shapes means cross-attn is being fed tokens")
 
         # upsample: pop one skip per level
         for up, level_blocks in zip(self.upsamples, self.up_blocks):
@@ -323,6 +331,20 @@ class Unet(nn.Module, DiffusionInterface):
             b_feat = b_feat[:, :, None].expand(-1, -1, T, -1, -1)
 
             m = self.ctx_mix(torch.cat([s_feat, k_feat, b_feat], dim=1))  # (B,ctx_dim,T,r,r)
+
+            # ---- NEW: add temporal embedding (unique per t) ----
+            if T > self.ctx_time_emb.num_embeddings:
+                raise ValueError(
+                    f"T={T} exceeds ctx_time_emb size={self.ctx_time_emb.num_embeddings}. "
+                    f"Increase seq_len in Unet(...) or use a larger embedding."
+                )
+
+            t_ids = torch.arange(T, device=m.device)                      # (T,)
+            t_emb = self.ctx_time_emb(t_ids).to(dtype=m.dtype)            # (T, ctx_dim)
+            t_emb = t_emb.transpose(0, 1)[None, :, :, None, None]         # (1, ctx_dim, T, 1, 1)
+            m = m + t_emb                                                 # broadcast over (B,ctx_dim,T,r,r)
+
+            # spatial pos enc (your existing learned per-(r,r) grid)
             m = self.ctx_pos[str(r)](m)
 
             ctx_by_res[r] = rearrange(m, "b d t h w -> b (t h w) d")       # (B, T*r*r, ctx_dim)
