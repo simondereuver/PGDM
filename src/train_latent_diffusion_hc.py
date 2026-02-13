@@ -7,7 +7,7 @@ from datetime import datetime
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader, Subset
 
-from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, collate_fn
+from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, collate_fn_ldm_T
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
@@ -111,7 +111,7 @@ def make_subset_loader(
         drop_last=drop_last,
         persistent_workers=(num_workers > 0),
         prefetch_factor=4 if num_workers > 0 else None,
-        collate_fn=collate_fn,
+        collate_fn=collate_fn_ldm_T,
     )
     return subset, dl
 
@@ -130,10 +130,17 @@ def main():
     VAL_FRAC = 0.1
     SPLIT_SEED = 42
 
-    raw_flux, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
+    # --- latent target options ---
+    USE_POSTERIOR_LATENTS = False          # <--- main change
+    LOGVAR_CLAMP = None #(-10.0, 6.0)           # prevents insane std outliers (optional but recommended)
+    LATENT_STATS = {}                    # will be filled by preprocess_batch for logging
+
+    #raw_flux, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
+    raw_flux, raw_T, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, include_T=True)
 
     # Optional subset (still memmap-backed)
     raw_flux = raw_flux[:train_B]
+    raw_T = raw_T[:train_B]
     params_list = params_list[:train_B]
 
     # Persistent split file (so LDM/val/test are stable across runs)
@@ -156,7 +163,7 @@ def main():
     # -------------------
     # Load VAE + scaler meta (MUST match VAE training)
     # -------------------
-    vae_ckpt = "checkpoints/vae_last.pt"
+    vae_ckpt = "checkpoints/vae/20260211-181814/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
 
@@ -208,11 +215,12 @@ def main():
     # IMPORTANT: LDMDataset applies scaler.forward_np() (asinh/linear/std) with NO clipping
     base_ds = LDMDataset(
         raw_flux=raw_flux,
-        params_list=params_list,
-        scaler=scaler,
-        T=T,
-        H=H,
-        W=W,
+        raw_T=raw_T, 
+        params_list=params_list, 
+        scaler=scaler, 
+        T=T, 
+        H=H, 
+        W=W
     )
 
     train_ds, train_dl = make_subset_loader(
@@ -264,15 +272,40 @@ def main():
     # Preprocess: encode x0 -> mu latents (on the fly)
     # -------------------
     def preprocess_batch(batch, device_):
-        x0_flux_trans, cond = batch  # x0 already TRANSFORMED by dataset
-        x0_flux_trans = x0_flux_trans.to(device_, non_blocking=True)
+        # batch from collate_fn_ldm_T: (x0, cond, T_gt)
+        x0_flux_trans, cond, T_gt = batch
 
-        if isinstance(cond, dict):
-            cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
+        x0_flux_trans = x0_flux_trans.to(device_, non_blocking=True)
+        cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
+        T_gt = T_gt.to(device_, non_blocking=True)
 
         with torch.no_grad():
-            mu, _logvar = vae.encoder(x0_flux_trans)  # (B,64,T,32,32)
-        return mu, cond
+            mu, logvar = vae.encoder(x0_flux_trans)
+
+            if LOGVAR_CLAMP is not None:
+                logvar = logvar.clamp(LOGVAR_CLAMP[0], LOGVAR_CLAMP[1])
+
+            if USE_POSTERIOR_LATENTS:
+                std = torch.exp(0.5 * logvar)
+                eps = torch.randn_like(std)
+                z = mu + eps * std
+            else:
+                z = mu
+
+            # stats unchanged...
+            LATENT_STATS["mu_mean"] = float(mu.mean().detach().cpu())
+            LATENT_STATS["mu_std"]  = float(mu.std().detach().cpu())
+            LATENT_STATS["mu_maxabs"] = float(mu.abs().max().detach().cpu())
+            LATENT_STATS["logvar_mean"] = float(logvar.mean().detach().cpu())
+            LATENT_STATS["logvar_std"]  = float(logvar.std().detach().cpu())
+            LATENT_STATS["std_mean"]    = float(torch.exp(0.5 * logvar).mean().detach().cpu())
+            LATENT_STATS["z_mean"] = float(z.mean().detach().cpu())
+            LATENT_STATS["z_std"]  = float(z.std().detach().cpu())
+            LATENT_STATS["z_maxabs"] = float(z.abs().max().detach().cpu())
+
+        # Attach for physics only (training_loop will strip before UNet)
+        cond["T_gt"] = T_gt
+        return z, cond
 
     # -------------------
     # Training setup
@@ -280,24 +313,26 @@ def main():
     accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=2)
     epochs = 150
 
+    dt_saved = float(params_list[0].get("dt_saved", 1.0))
+    # optional safety check (fast):
+    # assert all(abs(float(p.get("dt_saved", dt_saved)) - dt_saved) < 1e-12 for p in params_list)
+    print("[INFO] dt_saved =", dt_saved)
+    
     physics_fn = hc_physics_loss(
         decoder=vae.decoder,
         flux_scale=flux_scale,
-        flux_transform_mode=flux_transform_mode,  # critical for asinh
+        flux_transform_mode=flux_transform_mode,
         flux_scaler_eps=flux_scaler_eps,
-        clip=None,  # keep None for physical fidelity
         dx=1.0,
+        dt_saved=dt_saved,     # <-- constant from params_list[0]
         w_bc=1.0,
-        w_div=0.1,
-        w_spec=0.1,
+        w_pde=0.1,
+        w_fourier=0.1,
         w_smooth=0.0,
         band=1,
-        div_mask_mode="invert_bmask",
         latent_clip=3.0,
         latent_soft_clip=True,
         decode_fp32=True,
-        spec_use_log1p=True,
-        spec_use_ratio=False,
     )
 
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
@@ -325,9 +360,9 @@ def main():
 
     # Physics ramp (optional, keep as you had)
     loss_cfg.w_physics = 0.0
-    MAX_W = 0.1
+    MAX_W = 0.4
     WARMUP = 50
-    RAMP = 40
+    RAMP = 50
 
     def phys_w(epoch: int) -> float:
         if epoch < WARMUP:
@@ -363,6 +398,19 @@ def main():
             writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
             writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
 
+            writer.add_scalar("latent/mu_mean", LATENT_STATS.get("mu_mean", 0.0), st.global_step)
+            writer.add_scalar("latent/mu_std",  LATENT_STATS.get("mu_std", 0.0),  st.global_step)
+            writer.add_scalar("latent/mu_maxabs", LATENT_STATS.get("mu_maxabs", 0.0), st.global_step)
+
+            writer.add_scalar("latent/logvar_mean", LATENT_STATS.get("logvar_mean", 0.0), st.global_step)
+            writer.add_scalar("latent/logvar_std",  LATENT_STATS.get("logvar_std", 0.0),  st.global_step)
+            writer.add_scalar("latent/std_mean",    LATENT_STATS.get("std_mean", 0.0),    st.global_step)
+
+            writer.add_scalar("latent/z_mean", LATENT_STATS.get("z_mean", 0.0), st.global_step)
+            writer.add_scalar("latent/z_std",  LATENT_STATS.get("z_std", 0.0),  st.global_step)
+            writer.add_scalar("latent/z_maxabs", LATENT_STATS.get("z_maxabs", 0.0), st.global_step)
+
+
             batch_seen += 1
             if (batch_seen % steps_per_epoch) == 0:
                 next_epoch = batch_seen // steps_per_epoch
@@ -394,6 +442,8 @@ def main():
             "W": int(W),
             "T": int(T),
             "schedule": {"type": "loglinear", "N": 1000, "sigma_min": 0.02, "sigma_max": 10.0},
+            "latent_target": "posterior_sample" if USE_POSTERIOR_LATENTS else "mu_only",
+            "logvar_clamp": LOGVAR_CLAMP,
         },
         ckpt_out,
     )

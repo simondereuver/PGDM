@@ -91,15 +91,44 @@ def training_loop(loader      : DataLoader,
             with accelerator.accumulate(model):
                 optimizer.zero_grad(set_to_none=True)
                 x0, sigma, eps, cond = generate_train_sample(batch, schedule)
+
+                # ---- Ensure UNet conditioning never sees T_gt ----
+                phys_fn_eff = physics_loss_fn  # what we will pass into model.get_loss
+
+                if phys_fn_eff is not None and isinstance(cond, dict) and ("T_gt" in cond):
+                    # Keep T_gt for physics only
+                    T_gt = cond["T_gt"]
+
+                    # Strip T_gt from the conditioning passed to the UNet/model
+                    cond_model = {k: v for k, v in cond.items() if k != "T_gt"}
+
+                    # Capture the original physics function ONCE (prevents recursion)
+                    base_phys_fn = phys_fn_eff
+
+                    def phys_wrapped(x0_hat_latent: torch.Tensor, cond_in: dict):
+                        # cond_in is what model.get_loss passes to physics (usually the same dict you give it)
+                        if cond_in is None:
+                            cond_phys = {"T_gt": T_gt}
+                        elif isinstance(cond_in, dict):
+                            cond_phys = dict(cond_in)
+                            cond_phys["T_gt"] = T_gt
+                        else:
+                            # If cond_in isn't a dict for some reason, just call the base fn
+                            return base_phys_fn(x0_hat_latent, cond_in)
+
+                        return base_phys_fn(x0_hat_latent, cond_phys)
+
+                    cond = cond_model
+                    phys_fn_eff = phys_wrapped
+
                 loss, data_loss, phys_loss = model.get_loss(
                     x0,
                     sigma,
                     eps,
                     cond=cond,
                     cfg=loss_cfg,
-                    physics_loss_fn=physics_loss_fn,
+                    physics_loss_fn=phys_fn_eff,
                 )
-
             
                 accelerator.backward(loss)
                 optimizer.step()

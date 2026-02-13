@@ -7,7 +7,6 @@ from torch.amp import autocast
 # Helpers
 # -------------------------
 def _soft_clip(x: torch.Tensor, clip: float) -> torch.Tensor:
-    """Smooth alternative to clamp; keeps gradients nicer near limits."""
     c = float(clip)
     return c * torch.tanh(x / c)
 
@@ -19,140 +18,171 @@ def _inverse_flux_transform(
     scale: float,
     eps: float,
 ) -> torch.Tensor:
-    """
-    Invert the transform used for VAE/dataloader scaling.
-
-    flux_trans: (B,2,T,H,W) in transformed space (what VAE was trained to output)
-    returns:    (B,2,T,H,W) in physical units
-    """
     m = str(mode).lower()
     denom = float(scale) + float(eps)
-
     if m in {"linear", "std"}:
-        # forward: x / denom  => inverse: y * denom
         return flux_trans * denom
     elif m == "asinh":
-        # forward: asinh(x / denom) => inverse: sinh(y) * denom
         return torch.sinh(flux_trans) * denom
     else:
         raise ValueError(f"Unknown flux_transform_mode: {mode} (use 'asinh'|'linear'|'std')")
 
 
-# -------------------------
-# BC(F): boundary compliance (outer rectangular boundary)
-# -------------------------
-def _bc_loss_outer(flux: torch.Tensor, band: int = 1) -> torch.Tensor:
+def _bc_loss_outer(flux_cc: torch.Tensor, band: int = 1) -> torch.Tensor:
     """
-    Penalize normal component of flux on outer boundary.
-    flux: (B,2,T,H,W) where channels 0,1 are (qx,qy) in PHYSICAL units
+    Penalize normal component of *cell-centered* flux on outer boundary.
+    flux_cc: (B,2,T,H,W)
     """
-    f = flux.float()
+    f = flux_cc.float()
     qx, qy = f[:, 0], f[:, 1]  # (B,T,H,W)
     b = max(1, int(band))
-
-    # top/bottom => normal is ±y => penalize qy
     top = (qy[:, :, :b, :] ** 2).mean()
     bottom = (qy[:, :, -b:, :] ** 2).mean()
-
-    # left/right => normal is ±x => penalize qx
     left = (qx[:, :, :, :b] ** 2).mean()
     right = (qx[:, :, :, -b:] ** 2).mean()
-
     return top + bottom + left + right
 
 
-# -------------------------------
-# P1: Divergence/Continuity loss
-# -------------------------------
-def _div_loss_centered(flux: torch.Tensor, dx: float, mask: torch.Tensor | None = None) -> torch.Tensor:
+def _dTdt_forward(T: torch.Tensor, dt: float) -> torch.Tensor:
     """
-    Centered divergence on interior:
-      div = dqx/dx + dqy/dy computed on (1:-1,1:-1)
-    flux: (B,2,T,H,W) in PHYSICAL units
-    mask:
-      - None, or
-      - (B,1,H,W) or (B,H,W) or (B,T,H,W)
-      Mask is applied on the SAME interior grid as div.
+    Forward time derivative:
+      dTdt[t] = (T[t+1]-T[t]) / dt
+    T: (B,T,H,W)
+    returns: (B,T-1,H,W)
     """
-    f = flux.float()
-    qx, qy = f[:, 0], f[:, 1]  # (B,T,H,W)
-
-    # interior divergence (B,T,H-2,W-2)
-    dqx_dx = (qx[:, :, 1:-1, 2:] - qx[:, :, 1:-1, :-2]) / (2.0 * dx)
-    dqy_dy = (qy[:, :, 2:, 1:-1] - qy[:, :, :-2, 1:-1]) / (2.0 * dx)
-    div = dqx_dx + dqy_dy
-
-    if mask is None:
-        return (div ** 2).mean()
-
-    m = mask.float()
-    # accept (B,1,H,W)
-    if m.ndim == 4 and m.shape[1] == 1:
-        m = m[:, 0]  # (B,H,W)
-    # accept (B,H,W)
-    if m.ndim == 3:
-        m = m[:, None].expand(m.shape[0], div.shape[1], m.shape[1], m.shape[2])  # (B,T,H,W)
-
-    # now m should be (B,T,H,W)
-    m = m[:, :, 1:-1, 1:-1]  # align to div grid
-    return ((div * m) ** 2).mean()
+    return (T[:, 1:] - T[:, :-1]) / float(dt)
 
 
-# -------------------------
-# Spec(F): stable FFT loss
-# -------------------------
-def _spec_loss_fft(
-    flux: torch.Tensor,
-    *,
-    hf_power: float = 2.0,
-    hf_frac: float = 0.35,
-    eps: float = 1e-12,
-    use_ratio: bool = False,
-    use_log1p: bool = True,
-) -> torch.Tensor:
+def _masked_mse(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """
-    Penalize weighted high-frequency energy of the flux.
-    flux: (B,2,T,H,W) in PHYSICAL units
+    x, mask same shape. mask in {0,1} (or weights).
     """
-    f = flux.float()
-    B, C, T, H, W = f.shape
-
-    Fk = torch.fft.rfft2(f, dim=(-2, -1), norm="ortho")
-    P = (Fk.real ** 2 + Fk.imag ** 2)  # (B,2,T,H,W//2+1)
-
-    fy = torch.fft.fftfreq(H, d=1.0, device=f.device, dtype=torch.float32)
-    fx = torch.fft.rfftfreq(W, d=1.0, device=f.device, dtype=torch.float32)
-    r = torch.sqrt(fy[:, None] ** 2 + fx[None, :] ** 2)  # (H, W//2+1)
-
-    rmax = r.max().clamp_min(eps)
-    r_norm = r / rmax
-
-    hf_mask = (r_norm >= float(hf_frac)).to(P.dtype)
-    w = (r_norm ** float(hf_power)) * hf_mask
-    w = w[None, None, None, :, :]  # (1,1,1,H,W//2+1)
-
-    hf_energy = (P * w).mean(dim=(1, 2, 3, 4))  # (B,)
-    if use_ratio:
-        total_energy = P.mean(dim=(1, 2, 3, 4)).clamp_min(eps)
-        out = hf_energy / total_energy
-    else:
-        out = hf_energy
-
-    if use_log1p:
-        out = torch.log1p(out)
-
-    return out.mean()
+    num = (x.pow(2) * mask).sum()
+    den = mask.sum().clamp_min(1.0)
+    return num / den
 
 
-def _smooth_loss(flux: torch.Tensor) -> torch.Tensor:
-    f = flux.float()
+def _smooth_loss(flux_cc: torch.Tensor) -> torch.Tensor:
+    f = flux_cc.float()
     dW = f[..., 1:] - f[..., :-1]
     dH = f[..., 1:, :] - f[..., :-1, :]
     return (dW.pow(2).mean() + dH.pow(2).mean())
 
 
+def _harmonic_mean(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    # a,b same shape
+    return (2.0 * a * b) / (a + b + eps)
+
+
+def _solver_fourier_targets_from_T(
+    T: torch.Tensor,          # (B,T,H,W)
+    k_cc: torch.Tensor,       # (B,H,W)   (cell-centered k, physical units)
+    dx: float,
+    eps: float = 1e-12,
+):
+    """
+    Build solver-consistent *cell-centered* flux targets from T and k,
+    matching your solver's:
+        qx_p = -kxp*(T(i,j+1)-T(i,j))/dx
+        qx_m = -kxm*(T(i,j)-T(i,j-1))/dx
+        qx_cc = 0.5*(qx_p + qx_m)
+    Same for y.
+
+    Returns:
+      qx_cc_tgt, qy_cc_tgt: (B,T,H-2,W-2) on interior
+      qx_p, qx_m, qy_p, qy_m: (B,T,H-2,W-2) interior faces adjacent to each cell
+    """
+    B, TT, H, W = T.shape
+    dx = float(dx)
+
+    # Interior indices (match solver Iy=slice(1,-1), Ix=slice(1,-1))
+    # We'll compute everything on (H-2,W-2) representing cell centers i=1..H-2, j=1..W-2
+    Tc  = T[:, :, 1:-1, 1:-1]
+    Txp = T[:, :, 1:-1, 2:]
+    Txm = T[:, :, 1:-1, :-2]
+    Typ = T[:, :, 2:, 1:-1]
+    Tym = T[:, :, :-2, 1:-1]
+
+    kc  = k_cc[:, 1:-1, 1:-1]
+    kxp = k_cc[:, 1:-1, 2:]
+    kxm = k_cc[:, 1:-1, :-2]
+    kyp = k_cc[:, 2:, 1:-1]
+    kym = k_cc[:, :-2, 1:-1]
+
+    kx_p = _harmonic_mean(kc, kxp, eps=eps)  # (B,H-2,W-2)
+    kx_m = _harmonic_mean(kc, kxm, eps=eps)
+    ky_p = _harmonic_mean(kc, kyp, eps=eps)
+    ky_m = _harmonic_mean(kc, kym, eps=eps)
+
+    # Expand k over time
+    kx_p_t = kx_p[:, None].expand(B, TT, H - 2, W - 2)
+    kx_m_t = kx_m[:, None].expand(B, TT, H - 2, W - 2)
+    ky_p_t = ky_p[:, None].expand(B, TT, H - 2, W - 2)
+    ky_m_t = ky_m[:, None].expand(B, TT, H - 2, W - 2)
+
+    qx_p = -kx_p_t * (Txp - Tc) / dx
+    qx_m = -kx_m_t * (Tc - Txm) / dx
+    qy_p = -ky_p_t * (Typ - Tc) / dx
+    qy_m = -ky_m_t * (Tc - Tym) / dx
+
+    qx_cc_tgt = 0.5 * (qx_p + qx_m)
+    qy_cc_tgt = 0.5 * (qy_p + qy_m)
+
+    return qx_cc_tgt, qy_cc_tgt, qx_p, qx_m, qy_p, qy_m
+
+
+def _faces_from_cellcenter_q(
+    qx_cc: torch.Tensor,  # (B,T,H,W)
+    qy_cc: torch.Tensor,  # (B,T,H,W)
+):
+    """
+    Approximate face fluxes from cell-centered flux by neighbor averaging.
+    This is the only consistent option without predicting faces.
+
+    Returns faces on interior cells (H-2,W-2):
+      qx_p_hat, qx_m_hat, qy_p_hat, qy_m_hat : (B,T,H-2,W-2)
+
+    Interpretation:
+      - qx_p_hat corresponds to face between (i,j) and (i,j+1), approximated by avg of cell centers j and j+1.
+      - qx_m_hat corresponds to face between (i,j-1) and (i,j), avg of j and j-1.
+    """
+    # Slice interior cell centers
+    qx_c = qx_cc[:, :, 1:-1, 1:-1]
+    qy_c = qy_cc[:, :, 1:-1, 1:-1]
+
+    # Neighbor cell centers in +x and -x directions (still aligned to interior cell indices)
+    qx_r = qx_cc[:, :, 1:-1, 2:]     # cell (i,j+1)
+    qx_l = qx_cc[:, :, 1:-1, :-2]    # cell (i,j-1)
+
+    qy_u = qy_cc[:, :, 2:, 1:-1]     # cell (i+1,j)
+    qy_d = qy_cc[:, :, :-2, 1:-1]    # cell (i-1,j)
+
+    qx_p_hat = 0.5 * (qx_c + qx_r)
+    qx_m_hat = 0.5 * (qx_l + qx_c)
+    qy_p_hat = 0.5 * (qy_c + qy_u)
+    qy_m_hat = 0.5 * (qy_d + qy_c)
+
+    return qx_p_hat, qx_m_hat, qy_p_hat, qy_m_hat
+
+
+def _div_from_faces(
+    qx_p: torch.Tensor,  # (B,T,H-2,W-2)
+    qx_m: torch.Tensor,  # (B,T,H-2,W-2)
+    qy_p: torch.Tensor,  # (B,T,H-2,W-2)
+    qy_m: torch.Tensor,  # (B,T,H-2,W-2)
+    dx: float,
+):
+    """
+    Match solver's divergence:
+      div_q = -(qx_p - qx_m + qy_p - qy_m) / dx
+    Returns (B,T,H-2,W-2)
+    """
+    dx = float(dx)
+    return -(qx_p - qx_m + qy_p - qy_m) / dx
+
+
 # ------------------------
-# Main factory (call this)
+# Main factory (solver-consistent PINN-style loss)
 # ------------------------
 def hc_physics_loss(
     decoder,
@@ -161,103 +191,136 @@ def hc_physics_loss(
     flux_transform_mode: str = "std",
     flux_scaler_eps: float = 1e-12,
     dx: float = 1.0,
-    clip: float | None = None,  # debug-only safety valve (keep None for physical fidelity)
+    dt_saved: float = 1.0,
+    clip: float | None = None,
+    # weights
     w_bc: float = 1.0,
-    w_div: float = 0.1,
-    w_spec: float = 0.0,
+    w_pde: float = 0.1,
+    w_fourier: float = 0.1,
     w_smooth: float = 0.0,
     band: int = 1,
-    spec_hf_frac: float = 0.35,
-    spec_hf_power: float = 2.0,
-    spec_use_ratio: bool = False,
-    spec_use_log1p: bool = True,
     decode_fp32: bool = True,
     latent_clip: float | None = 3.0,
     latent_soft_clip: bool = True,
     debug_nan: bool = True,
-    div_mask_mode: str = "invert_bmask",
+    # normalization constants (keep consistent with your dataloader)
+    K_MIN: float = 5.0,
+    K_MAX: float = 30.0,
+    SOURCE_POWER_MAX: float = 500.0,
 ):
     """
     Returns physics_loss_fn(x0_hat_latent, cond) -> scalar.
 
-    Key point:
-      - decoder(latent) outputs FLUX IN TRANSFORMED SPACE (same as VAE training targets),
-        so we MUST invert that transform to PHYSICAL units before computing physics.
+    cond must include:
+      - k:      (B,1,H,W) normalized 0..1
+      - bmask:  (B,1,H,W) boundary=1 interior=0
+      - source: (B,1,T,H,W) normalized 0..1 (by SOURCE_POWER_MAX)
+      - T_gt:   (B,1,T,H,W) temperature in solver units (NOT normalized)
     """
-
     mode = str(flux_transform_mode).lower()
     scale = float(flux_scale)
     eps = float(flux_scaler_eps)
 
-    def physics_loss_fn(x0_hat_latent: torch.Tensor, cond: dict) -> torch.Tensor:
-        # ---- keep x0_hat within VAE latent support (prevents decoder blowups -> NaNs) ----
+    dt_saved = float(dt_saved)
+    dx = float(dx)
+
+    def physics_loss_fn(x0_hat_latent: torch.Tensor, cond: dict, aux: dict | None = None) -> torch.Tensor:
+        # ---- latent clip for decoder stability ----
         if latent_clip is not None:
             if latent_soft_clip:
                 x0_hat_latent = _soft_clip(x0_hat_latent, float(latent_clip))
             else:
                 x0_hat_latent = x0_hat_latent.clamp(-float(latent_clip), float(latent_clip))
 
-        # ---- decode with grads ----
+        # ---- decode flux (transformed space) ----
         dev_type = "cuda" if x0_hat_latent.is_cuda else "cpu"
         if decode_fp32:
             with autocast(device_type=dev_type, enabled=False):
-                flux_trans = decoder(x0_hat_latent.float())  # (B,out_ch,T,H,W) in transformed space
+                flux_trans = decoder(x0_hat_latent.float())
         else:
             with autocast(device_type=dev_type, enabled=(dev_type == "cuda")):
                 flux_trans = decoder(x0_hat_latent)
 
-        # keep only (qx,qy) transformed channels
         flux_trans = flux_trans[:, :2].float()  # (B,2,T,H,W)
 
-        # ---- invert transform to physical units (CRITICAL for asinh) ----
-        flux = _inverse_flux_transform(flux_trans, mode=mode, scale=scale, eps=eps).float()
-
-        # optional debug clamp (breaks physical fidelity if enabled)
+        # ---- invert transform -> physical cell-centered flux ----
+        flux_cc = _inverse_flux_transform(flux_trans, mode=mode, scale=scale, eps=eps).float()  # (B,2,T,H,W)
         if clip is not None:
-            flux = flux.clamp(-float(clip), float(clip))
+            flux_cc = flux_cc.clamp(-float(clip), float(clip))
 
-        # ---- divergence mask ----
-        bmask = cond.get("bmask", None)  # (B,1,H,W) boundary=1, interior=0
-        div_mask = None
-        if div_mask_mode == "invert_bmask" and bmask is not None:
-            div_mask = (1.0 - bmask.float()).clamp(0.0, 1.0)
-        elif div_mask_mode == "none":
-            div_mask = None
+        # ---- unpack cond ----
+        bmask = cond["bmask"].float()  # (B,1,H,W)
+        interior_hw = (1.0 - bmask).clamp(0.0, 1.0)  # (B,1,H,W)
 
-        # ---- losses ----
-        L = flux.sum() * 0.0
+        T_gt = cond["T_gt"].float()[:, 0]  # (B,T,H,W)
 
+        source = (cond["source"].float() * float(SOURCE_POWER_MAX))[:, 0]  # (B,T,H,W)
+
+        k_norm = cond["k"].float()[:, 0]  # (B,H,W) normalized
+        k_cc = float(K_MIN) + k_norm * (float(K_MAX) - float(K_MIN))  # (B,H,W) physical
+
+        # ---- predicted cell-centered components ----
+        qx_cc = flux_cc[:, 0]  # (B,T,H,W)
+        qy_cc = flux_cc[:, 1]  # (B,T,H,W)
+
+        # ---- interior mask (H-2,W-2) expanded over time ----
+        m_hw = interior_hw[:, :, 1:-1, 1:-1]  # (B,1,H-2,W-2)
+        m_hw_t = m_hw[:, 0][:, None]  # (B,1,H-2,W-2) -> will expand
+
+        # =====================================================================
+        # Fourier residual (SOLVER-CONSISTENT)
+        #   Compare predicted q_cc to target q_cc(T_gt,k) defined by solver discretization.
+        # =====================================================================
+        qx_tgt, qy_tgt, _, _, _, _ = _solver_fourier_targets_from_T(T_gt, k_cc, dx=dx, eps=1e-12)  # (B,T,H-2,W-2)
+
+        qx_i = qx_cc[:, :, 1:-1, 1:-1]
+        qy_i = qy_cc[:, :, 1:-1, 1:-1]
+
+        r_fx = qx_i - qx_tgt
+        r_fy = qy_i - qy_tgt
+        r_f2 = r_fx.pow(2) + r_fy.pow(2)
+
+        m_f = m_hw_t.expand_as(r_f2)
+        L_fourier = (r_f2 * m_f).sum() / m_f.sum().clamp_min(1.0) if w_fourier > 0 else (r_f2.sum() * 0.0)
+
+        # =====================================================================
+        # PDE residual (SOLVER-CONSISTENT FORM)
+        #   Solver update uses div from faces: div_q = -(qx_p-qx_m+qy_p-qy_m)/dx
+        #   We reconstruct faces from predicted cell-centered q via neighbor averaging.
+        #   Then enforce: dTdt - (div_q + source) = 0  (matches solver: T_{n+1}=T_n+dt*(div_q+source))
+        # =====================================================================
+        dTdt = _dTdt_forward(T_gt, dt_saved)  # (B,T-1,H,W)
+        dTdt_i = dTdt[:, :, 1:-1, 1:-1]       # (B,T-1,H-2,W-2)
+
+        qx_p_hat, qx_m_hat, qy_p_hat, qy_m_hat = _faces_from_cellcenter_q(qx_cc, qy_cc)  # (B,T,H-2,W-2)
+        div_hat = _div_from_faces(qx_p_hat, qx_m_hat, qy_p_hat, qy_m_hat, dx=dx)         # (B,T,H-2,W-2)
+        div_hat_i = div_hat[:, :-1]  # align to T-1
+
+        src_i = source[:, :-1, 1:-1, 1:-1]  # (B,T-1,H-2,W-2)
+
+        m_pde = m_hw_t.expand_as(dTdt_i)
+        r_pde = dTdt_i - (div_hat_i + src_i)
+        L_pde = _masked_mse(r_pde, m_pde) if w_pde > 0 else (r_pde.sum() * 0.0)
+
+        # =====================================================================
+        # BC + smooth
+        # =====================================================================
+        L = flux_cc.sum() * 0.0
         if w_bc > 0:
-            L = L + w_bc * _bc_loss_outer(flux, band=band)
-
-        if w_div > 0:
-            L = L + w_div * _div_loss_centered(flux, dx=dx, mask=div_mask)
-
-        if w_spec > 0:
-            L = L + w_spec * _spec_loss_fft(
-                flux,
-                hf_frac=spec_hf_frac,
-                hf_power=spec_hf_power,
-                use_ratio=spec_use_ratio,
-                use_log1p=spec_use_log1p,
-            )
-
+            L = L + float(w_bc) * _bc_loss_outer(flux_cc, band=band)
+        if w_pde > 0:
+            L = L + float(w_pde) * L_pde
+        if w_fourier > 0:
+            L = L + float(w_fourier) * L_fourier
         if w_smooth > 0:
-            L = L + w_smooth * _smooth_loss(flux)
+            L = L + float(w_smooth) * _smooth_loss(flux_cc)
 
         if debug_nan and (not torch.isfinite(L)):
-            Lbc = _bc_loss_outer(flux, band=band).detach()
-            Ldv = _div_loss_centered(flux, dx=dx, mask=div_mask).detach() if w_div > 0 else Lbc.new_tensor(0.0)
-            Lsp = _spec_loss_fft(
-                flux,
-                hf_frac=spec_hf_frac,
-                hf_power=spec_hf_power,
-                use_ratio=spec_use_ratio,
-                use_log1p=spec_use_log1p,
-            ).detach() if w_spec > 0 else Lbc.new_tensor(0.0)
-
             raise RuntimeError(
-                f"NaN/Inf physics: bc={float(Lbc):.3e} div={float(Ldv):.3e} spec={float(Lsp):.3e} "
+                f"NaN/Inf physics loss. "
+                f"bc={float(_bc_loss_outer(flux_cc, band=band).detach()):.3e} "
+                f"pde={float(L_pde.detach()):.3e} "
+                f"fourier={float(L_fourier.detach()):.3e} "
                 f"flux_trans finite={torch.isfinite(flux_trans).all().item()}"
             )
 

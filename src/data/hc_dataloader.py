@@ -92,10 +92,25 @@ class LDMDataset(Dataset):
     Returns:
       x0_flux_scaled: (2, T, H, W)
       cond: {"k":(1,H,W), "bmask":(1,H,W), "source":(1,T,H,W)}
+      T_gt: (1, T, H, W)   ground-truth temperature (UNSCALED, solver units)
     """
-    def __init__(self, raw_flux: np.ndarray, params_list: list, scaler: FluxScaler, T: int, H: int, W: int):
+    def __init__(
+        self,
+        raw_flux: np.ndarray,
+        raw_T: np.ndarray,
+        params_list: list,
+        scaler: FluxScaler,
+        T: int,
+        H: int,
+        W: int
+    ):
         assert raw_flux.ndim == 5, raw_flux.shape  # (B,T,2,H,W)
+        assert raw_T.ndim == 5, raw_T.shape        # (B,T,1,H,W)
+        assert raw_flux.shape[0] == raw_T.shape[0], (raw_flux.shape, raw_T.shape)
+        assert raw_flux.shape[1] == raw_T.shape[1], (raw_flux.shape, raw_T.shape)
+
         self.raw_flux = raw_flux
+        self.raw_T = raw_T
         self.params_list = params_list
         self.scaler = scaler
         self.T, self.H, self.W = int(T), int(H), int(W)
@@ -108,8 +123,12 @@ class LDMDataset(Dataset):
         f_scaled = self.scaler.forward_np(f)  # no clipping
         x0 = torch.from_numpy(f_scaled).permute(1, 0, 2, 3).float()  # (2,T,H,W)
 
+        T_gt_np = np.asarray(self.raw_T[idx])           # (T,1,H,W) view into read-only memmap
+        T_gt_np = np.ascontiguousarray(T_gt_np.copy()) # make it writable + contiguous
+        T_gt = torch.from_numpy(T_gt_np).permute(1, 0, 2, 3)  # (1,T,H,W), float32 already
+
         cond = build_cond_from_params(self.params_list[idx], self.T, self.H, self.W)
-        return x0, cond
+        return x0, cond, T_gt
 
 def collate_fn(batch):
     x0s, conds = zip(*batch)
@@ -121,34 +140,96 @@ def collate_fn(batch):
 
     return x0_b, {"k": k_b, "bmask": bmask_b, "source": source_b}
 
-def load_or_generate_heat_flux(H: int, W: int, T: int, B: int, data_root: str = "data/heat_conduction"):
-    data_dir = os.path.join(data_root, f"vae_cache_{H}x{W}_T{T}_B{B}")
+def load_or_generate_heat_flux(
+    H: int,
+    W: int,
+    T: int,
+    B: int,
+    data_root: str = "data/heat_conduction",
+    include_T: bool = False,   # <-- NEW
+):
+    data_dir = os.path.join(data_root, f"vae_cache_new_physics_{H}x{W}_T{T}_B{B}")
     flux_path = os.path.join(data_dir, "raw_flux.npy")
+    T_path = os.path.join(data_dir, "raw_T.npy")
     params_path = os.path.join(data_dir, "params_list.pkl")
 
-    if os.path.exists(flux_path) and os.path.exists(params_path):
+    have_flux = os.path.exists(flux_path)
+    have_params = os.path.exists(params_path)
+    have_T = os.path.exists(T_path)
+
+    if have_flux and have_params and (have_T or not include_T):
         print("Loading cached heat data (memmap)...")
-        raw_flux = np.load(flux_path, mmap_mode="r")  # <-- key change
+        raw_flux = np.load(flux_path, mmap_mode="r")  # (B,T,2,H,W)
         with open(params_path, "rb") as f:
             params_list = pickle.load(f)
-    else:
-        print("Generating heat conduction data...")
-        _raw_obs, raw_flux, params_list = generate_new_heat_data(
-            Nx=W, Ny=H, max_samples=B, time_steps=T, save_every=8,
-            return_params=True, return_flux=True, seed=0
+
+        if include_T:
+            raw_T = np.load(T_path, mmap_mode="r")    # (B,T,1,H,W)
+            return raw_flux, raw_T, params_list
+
+        return raw_flux, params_list
+
+    print("Generating heat conduction data...")
+    os.makedirs(data_dir, exist_ok=True)
+
+    if include_T:
+        data, raw_flux, params_list = generate_new_heat_data(
+            Nx=W, Ny=H,
+            max_samples=B,
+            time_steps=T,
+            save_every=8,
+            return_params=True,
+            return_flux=True,
+            return_data=True,   # <-- NEW capability
+            seed=0,
         )
-        os.makedirs(data_dir, exist_ok=True)
+        raw_flux = raw_flux.astype(np.float32)
+        raw_T = data[:, :, 0:1].astype(np.float32)  # (B,T,1,H,W)
+
         np.save(flux_path, raw_flux)
+        np.save(T_path, raw_T)
         with open(params_path, "wb") as f:
             pickle.dump(params_list, f)
 
-        # Re-open as memmap so downstream always sees memmap
         raw_flux = np.load(flux_path, mmap_mode="r")
+        raw_T = np.load(T_path, mmap_mode="r")
+        return raw_flux, raw_T, params_list
 
+    # include_T == False (old behavior)
+    _raw_obs, raw_flux, params_list = generate_new_heat_data(
+        Nx=W, Ny=H,
+        max_samples=B,
+        time_steps=T,
+        save_every=8,
+        return_params=True,
+        return_flux=True,
+        seed=0,
+    )
+    raw_flux = raw_flux.astype(np.float32)
+    np.save(flux_path, raw_flux)
+    with open(params_path, "wb") as f:
+        pickle.dump(params_list, f)
+
+    raw_flux = np.load(flux_path, mmap_mode="r")
     return raw_flux, params_list
+
+def collate_fn_ldm_T(batch):
+    # batch items: (x0, cond, T_gt)
+    x0s, conds, Ts = zip(*batch)
+
+    x0_b = torch.stack(x0s, dim=0)  # (B,2,T,H,W)
+    T_b  = torch.stack(Ts, dim=0)   # (B,1,T,H,W)
+
+    k_b      = torch.stack([c["k"] for c in conds], dim=0)        # (B,1,H,W)
+    bmask_b  = torch.stack([c["bmask"] for c in conds], dim=0)    # (B,1,H,W)
+    source_b = torch.stack([c["source"] for c in conds], dim=0)   # (B,1,T,H,W)
+
+    cond_b = {"k": k_b, "bmask": bmask_b, "source": source_b}
+    return x0_b, cond_b, T_b
 
 def ldm_dataloader(
     raw_flux: np.ndarray,
+    raw_T: np.ndarray,              # <-- NEW
     params_list: list,
     flux_scale: float,
     flux_scale_mode: str,
@@ -162,13 +243,8 @@ def ldm_dataloader(
     flux_scaler_eps: float = 1e-12,
     drop_last: bool = True,
 ):
-    """
-    Dataloader for LDM training.
-    NOTE: No clipping; uses FluxScaler(mode, scale, eps).
-    """
     scaler = FluxScaler(mode=flux_scale_mode, scale=flux_scale, eps=flux_scaler_eps)
-
-    ds = LDMDataset(raw_flux, params_list, scaler=scaler, T=T, H=H, W=W)
+    ds = LDMDataset(raw_flux, raw_T, params_list, scaler=scaler, T=T, H=H, W=W)
     dl = DataLoader(
         ds,
         batch_size=batch_size,
@@ -179,7 +255,7 @@ def ldm_dataloader(
         drop_last=drop_last,
         persistent_workers=(num_workers > 0),
         prefetch_factor=4 if num_workers > 0 else None,
-        collate_fn=collate_fn,
+        collate_fn=collate_fn_ldm_T,   # <-- IMPORTANT
     )
     return ds, dl
 

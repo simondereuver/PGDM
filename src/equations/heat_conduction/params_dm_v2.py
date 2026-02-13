@@ -79,7 +79,7 @@ def sample_params_random(
     source_time_probs=None,
     allow_k_blob=True,
     blob_norm="sum",
-    warmup_saved_range=(0, 16),
+    warmup_saved_range=(0, 0),
     n_sources=(1, 2),
 ):
     params = {}
@@ -113,12 +113,14 @@ def generate_new_heat_data(
     return_params: bool = False,
     return_flux: bool = False,
     return_flux_faces: bool = False,
+    return_data: bool = False,   # <-- NEW
     seed: int = 0,
     allow_k_blob: bool = True,
 ):
     """
-    Compatibility with your existing call-site:
-      _raw_obs, raw_flux, params_list = generate_new_heat_data(... return_flux=True, return_params=True)
+      If return_data=True AND return_flux=True, also get temperature frames:
+        data: (B,T,3,H,W) channels [T, T_dot, T_ddot]
+        flux: (B,T,2,H,W) channels [qx, qy]
     """
     dx = float(dx)
     dt_global = compute_dt_global(dx, K_MAX_ALLOWED)
@@ -127,15 +129,15 @@ def generate_new_heat_data(
     rng = np.random.default_rng(seed)
     params_list = []
 
-    for i in range(int(max_samples)):
+    for _ in range(int(max_samples)):
         params = sample_params_random(Nx, Ny, dx, rng, allow_k_blob=allow_k_blob)
         params["dt"] = float(dt_global)
         params["save_every"] = int(save_every)
         params["dt_saved"] = float(dt_saved_global)
-        params["seed"] = int(rng.integers(0, 2**31 - 1))  # per-sample randomness if needed
+        params["seed"] = int(rng.integers(0, 2**31 - 1))
         params_list.append(params)
 
-    # Generate
+    # --- If flux requested, call solver once and return flux (+ optional faces) (+ optional data)
     if return_flux or return_flux_faces:
         out = generate_heat_conduction_data(
             params_list,
@@ -143,17 +145,19 @@ def generate_new_heat_data(
             return_flux=return_flux,
             return_flux_faces=return_flux_faces,
             save_every=save_every,
-            return_data=False,  # flux-only path for VAE/LDM
+            return_data=return_data,   # <-- NEW: allow data in flux path
         )
 
+        # Normalize return shape:
+        # - if return_flux_faces: (data_or_None, flux, flux_faces) or (None, flux, flux_faces)
+        # - else:                (data_or_None, flux)
         if return_params:
-            # out is either (None, flux) or (None, flux, flux_faces)
             if isinstance(out, tuple):
                 return (*out, params_list)
             return out, params_list
-
         return out
 
+    # --- data-only path
     data = generate_heat_conduction_data(
         params_list,
         time_steps=time_steps,
