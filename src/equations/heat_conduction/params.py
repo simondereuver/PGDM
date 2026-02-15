@@ -1,103 +1,220 @@
+# src/equations/heat_conduction/params.py
 import numpy as np
-import copy
-from src.equations.heat_conduction.solver import generate_heat_conduction_data
-from src.equations.heat_conduction.animate import animate_batch_data
-import torch
-from torch.utils.data import Dataset, DataLoader
 
+from src.equations.heat_conduction.solver import (
+    generate_heat_conduction_data,
+    make_gaussian_blob,
+)
+from src.equations.heat_conduction.solver import make_uniform_disk_blob
 
-def sample_simulation_params(Nx, Ny, dx=1, seed=42, num_params = 10):
-    assert Nx > 0
-    assert Ny > 0
+# GLOBAL DATASET STABILITY RULES
+K_MIN_ALLOWED = 5.0
+K_MAX_ALLOWED = 50.0   # cap conductivity so dt can be global and stable
+DT_SAFETY = 0.8        # safety factor for dt scheme
+
+def compute_dt_global(dx: float, k_max_allowed: float = K_MAX_ALLOWED) -> float:
+    """
+    Global dt chosen for stability of explicit scheme using the worst-case conductivity.
+    Matches your previous formula:
+        dt = 0.8 * (dx^2 / (8 * k_max))
+    but now k_max is fixed to k_max_allowed for all samples.
+    """
+    return float(DT_SAFETY * (dx**2 / (8.0 * float(k_max_allowed))))
+
+def generate_new_heat_data(
+    Nx,
+    Ny,
+    dx=1.0,
+    max_samples=1,
+    save_every: int = 4,
+    time_steps: int = 32,
+    return_params: bool = False,
+    return_flux: bool = False,
+    seed: int = 0,
+    # sampling ranges
+    init_heat_range=(100.0, 500.0),
+    base_k_range=(K_MIN_ALLOWED, K_MAX_ALLOWED),
+    base_temp_range=(0.0, 50.0),
+    r_pix_range=(6.0, 18.0),
+    allow_k_blob: bool = True,
+):
+    """
+    Random sampling version:
+      - blob ALWAYS centered
+      - radius varies
+      - blob normalized by sum => init_heat = total power per unit time
+      - heterogeneous k still supported
+    """
+
+    dx = float(dx)
+    dt_global = compute_dt_global(dx, K_MAX_ALLOWED)
+    dt_saved_global = dt_global * int(save_every)
+
+    rng = np.random.default_rng(seed)
     params_list = []
-    for i in num_params:
+
+    cx = int(Nx // 2)
+    cy = int(Ny // 2)
+
+    for _ in range(int(max_samples)):
         params = {}
-        np.random.seed = seed+i
+        params["Nx"] = int(Nx)
+        params["Ny"] = int(Ny)
+        params["dx"] = float(dx)
 
-        params["init_heat"] = np.random.uniform(100, 3000)
-        params["source_continuous"] = np.random.rand() < 0.5
+        # --- Random init heat (total power per unit time) ---
+        params["init_heat"] = float(rng.uniform(*init_heat_range))
 
-        params["source_pos"] = (
-            np.random.randint(Nx // 4, 3 * Nx // 4),
-            np.random.randint(Ny // 4, 3 * Ny // 4)
-        )
+        # --- Always continuous / constant if that’s what you want ---
+        params["source_time_mode"] = "constant"
+        params["source_continuous"] = True
 
-        base_k = np.random.uniform(5.0, 50.0)
-        k = np.ones((Nx, Ny)) * base_k
+        # --- Always centered ---
+        params["source_pos"] = (cx, cy)
 
-        if np.random.rand() < 0.7:
-            x0 = np.random.randint(10, Nx - 20)
-            y0 = np.random.randint(10, Ny - 20)
-            w = np.random.randint(5, 25)
-            h = np.random.randint(5, 25)
-            k[x0:x0+w, y0:y0+h] *= np.random.uniform(0.2, 3.0)
+        # --- Vary blob size ---
+        r = float(rng.uniform(*r_pix_range))
+        params["source_sigma_pix"] = r  # keep your naming, even though it's radius now
 
+        # --- k field (heterogeneous) ---
+        base_k = float(rng.uniform(*base_k_range))
+        k = np.ones((Ny, Nx), dtype=np.float32) * base_k  # NOTE: (Ny,Nx)
+
+        if allow_k_blob and rng.random() < 0.7:
+            y0 = int(rng.integers(10, max(11, Ny - 20)))
+            x0 = int(rng.integers(10, max(11, Nx - 20)))
+            h = int(rng.integers(5, 25))
+            w = int(rng.integers(5, 25))
+            y1 = min(Ny, y0 + h)
+            x1 = min(Nx, x0 + w)
+            k[y0:y1, x0:x1] *= float(rng.uniform(0.2, 3.0))
+
+        k = np.clip(k, K_MIN_ALLOWED, K_MAX_ALLOWED).astype(np.float32)
         params["k"] = k
-        base_temp = np.random.randint(0, 50)
-        temp = np.ones((Nx, Ny)) * base_temp
 
-        params["temp"] = temp
+        # --- initial temperature ---
+        base_temp = float(rng.uniform(*base_temp_range))
+        params["temp"] = (np.ones((Ny, Nx), dtype=np.float32) * base_temp).astype(np.float32)
 
-        k_max = k.max()
-        params["dt"] = 0.8 * (dx**2 / (8 * k_max))
+        # --- dt (global) ---
+        params["dt"] = float(dt_global)
+        params["save_every"] = int(save_every)
+        params["dt_saved"] = float(dt_saved_global)
+        params["seed"] = int(rng.integers(0, 2**31 - 1))
+
+        # --- source blob: uniform disk, centered, SUM-normalized ---
+        blob = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)
+        blob = blob / (float(blob.sum()) + 1e-12)   # <<<<<< THE IMPORTANT LINE
+        params["_source_blob"] = blob
+
         params_list.append(params)
 
-    return params_list
+    if return_flux:
+        data, flux = generate_heat_conduction_data(
+            params_list,
+            time_steps=time_steps,
+            return_flux=True,
+            save_every=save_every,
+        )
+        if return_params:
+            return data, flux, params_list
+        return data, flux
 
-def generate_new_heat_data(Nx, Ny, dx=1, max_init_heat = 3000, max_base_k = 50, max_base_temp = 3000, max_samples = 50,time_steps=100):
-    init_heat_list = np.linspace(100, max_init_heat, 100)
-    max_base_k_list = np.linspace(5.0, max_base_k)
-    max_base_temp_list = np.linspace(0,max_base_temp, 10)
-    Nx_list = np.linspace(5, Nx - Nx % 5, 5)
-    Ny_list = np.linspace(5, Ny - Ny % 5, 5)
-    params_list = []
-    counter = 0
-    for init_heat in init_heat_list:
-        for base_k in max_base_k_list:
-            for base_temp in max_base_temp_list:
-                for nx in Nx_list:
-                    for ny in Ny_list:
-                        for i in range(2):
-                            params = {}
-                            params["Nx"] = Nx
-                            params["Ny"] = Ny
-                            params["dx"] = dx
-                            params["init_heat"] = init_heat
-                            params["source_continuous"] = False if i > 0 else True
+    data = generate_heat_conduction_data(
+        params_list,
+        time_steps=time_steps,
+        save_every=save_every,
+    )
+    if return_params:
+        return data, params_list
+    return data
 
-                            params["source_pos"] = ( nx,ny )
 
-                            k = np.ones((Nx, Ny)) * base_k
+import time
+import matplotlib.pyplot as plt
+import numpy as np
 
-                            if np.random.rand() < 0.7:
-                                x0 = np.random.randint(10, Nx - 20)
-                                y0 = np.random.randint(10, Ny - 20)
-                                w = np.random.randint(5, 25)
-                                h = np.random.randint(5, 25)
-                                k[x0:x0+w, y0:y0+h] *= np.random.uniform(0.2, 3.0)
+def animate_heat_data(
+    data,
+    params,
+    flux=None,
+    batch_index=0,
+    channel=0,
+    cmap="inferno",
+    vmin=None,
+    vmax=None,
+):
+    """
+    Real-time animation of heat solver output.
 
-                            params["k"] = k
-                            temp = np.ones((Nx, Ny)) * base_temp
+    data: (B, T, 3, Ny, Nx)
+    flux: optional (B, T, 2, Ny, Nx)
+    params: params_list[b]
+    channel:
+        0 = T
+        1 = T_dot
+        2 = T_ddot
+    """
 
-                            params["temp"] = temp
-                            assert type(k) == np.ndarray
-                            #k_max = k.max()
-                            params["dt"] = 0.8 * (dx**2 / (8 * max_base_k))
-                            params_list.append(params)
+    dt_saved = float(params["dt_saved"])
+    frames = data.shape[1]
 
-                            counter += 1
-                            if counter >= max_samples:
-                                break
-                        if counter >= max_samples:
-                            break
-                    if counter >= max_samples:
-                        break
-                if counter >= max_samples:
-                    break
-            if counter >= max_samples:
-                break
-        if counter >= max_samples:
-            break
+    field = data[batch_index, :, channel]
 
-    return params_list
-#animate_batch_data(generate_new_heat_data(64,64))
+    if vmin is None:
+        vmin = np.min(field)
+    if vmax is None:
+        vmax = np.max(field)
+
+    plt.ion()
+    fig, ax = plt.subplots(figsize=(6, 6))
+    im = ax.imshow(field[0], cmap=cmap, vmin=vmin, vmax=vmax)
+    cb = plt.colorbar(im, ax=ax)
+    ax.set_title("t = 0")
+
+    if flux is not None:
+        skip = max(1, field.shape[-1] // 32)
+        y, x = np.mgrid[0:field.shape[-2]:skip,
+                        0:field.shape[-1]:skip]
+        qx = flux[batch_index, 0, 0, ::skip, ::skip]
+        qy = flux[batch_index, 0, 1, ::skip, ::skip]
+        quiv = ax.quiver(x, y, qx, qy, color="cyan", scale=50)
+
+    for t in range(frames):
+        start = time.time()
+
+        im.set_data(field[t])
+        ax.set_title(f"t = {t * dt_saved:.3f}")
+
+        if flux is not None:
+            qx = flux[batch_index, t, 0, ::skip, ::skip]
+            qy = flux[batch_index, t, 1, ::skip, ::skip]
+            quiv.set_UVC(qx, qy)
+
+        fig.canvas.draw()
+        fig.canvas.flush_events()
+
+        # real-time pacing
+        elapsed = time.time() - start
+        sleep = max(0.0, dt_saved - elapsed)
+        time.sleep(sleep)
+
+    plt.ioff()
+    plt.show()
+
+if __name__ == "__main__":
+    data, flux, params_list = generate_new_heat_data(
+        128, 128,
+        max_samples=1,
+        time_steps=32,
+        save_every=128,
+        return_flux=True,
+        return_params=True,
+    )
+
+    animate_heat_data(
+        data=data,
+        flux=flux,
+        params=params_list[0],
+        channel=0,   # temperature
+    )

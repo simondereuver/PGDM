@@ -30,6 +30,8 @@ from src.data.hc_dataloader import load_or_generate_heat_flux, VAEDataset
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D, vae_loss
 
+from src.post_scaler_stats import sample_post_scaler_stats
+
 # Performance knobs
 torch.backends.cudnn.benchmark = True
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -247,6 +249,29 @@ def main():
     # -------------------
     flux_scale = compute_flux_scale(raw_flux, mode=SCALE_EST_MODE)
     scaler = FluxScaler(mode=FLUX_TRANSFORM_MODE, scale=flux_scale)
+
+
+    # What the VAE will actually see (post-scaler) — no big allocations
+    sample_post_scaler_stats(
+        raw_flux,
+        scaler,
+        name="flux_transformed (what VAE sees)",
+        sample_n=2_000_000,
+        seed=1,
+        clip_diag=10.0,
+    )
+
+    # Optional: physical-units baseline (identity transform)
+    identity = FluxScaler(mode="linear", scale=1.0)
+    sample_post_scaler_stats(
+        raw_flux,
+        identity,
+        name="flux_raw (physical units)",
+        sample_n=2_000_000,
+        seed=0,
+        clip_diag=None,
+    )
+
 
     # raw stats in physical units (identity scaler)
     print("\n=== Data stats from flux scaler ===")

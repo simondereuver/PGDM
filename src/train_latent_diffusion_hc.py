@@ -136,7 +136,7 @@ def main():
     LATENT_STATS = {}                    # will be filled by preprocess_batch for logging
 
     #raw_flux, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
-    raw_flux, raw_T, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, include_T=True)
+    raw_flux, raw_T, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, include_T=True, save_every=8, seed=0)
 
     # Optional subset (still memmap-backed)
     raw_flux = raw_flux[:train_B]

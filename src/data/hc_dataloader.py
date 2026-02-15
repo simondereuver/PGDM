@@ -6,57 +6,41 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from typing import Optional
 
-from src.equations.heat_conduction.params_dm_v2 import generate_new_heat_data
+from src.equations.heat_conduction.params import (
+    generate_new_heat_data,
+    K_MIN_ALLOWED,
+    K_MAX_ALLOWED,
+)
+
 from src.data.scaling import FluxScaler
 
-# Keep consistent with params_dm_v2.py if you use source normalization
-INIT_HEAT_MAX = 500.0
-K_MIN = 5.0
-K_MAX = 30.0
-DT_SAFETY = 0.8
-
-def compute_dt_min_global(dx: float, k_max: float = K_MAX) -> float:
-    return float(DT_SAFETY * (dx**2 / (8.0 * float(k_max))))
 
 def build_cond_from_params(params: dict, T: int, H: int, W: int) -> dict:
-    """
-    Returns:
-      k:      (1,H,W)
-      bmask:  (1,H,W)
-      source: (1,T,H,W)
-
-    NOTE (aligned with solver "physics-correct save_every"):
-      - init_heat (or source_power) is POWER PER UNIT TIME
-      - source(t,y,x) = source_power * a(t) * blob(y,x)
-      - NO division by dt_saved here.
-    """
-    k_np = params["k"]                  # (H,W)
-    blob_np = params["_source_blob"]    # (H,W)
-    a_out_np = params["_a_out"]         # (T,)
+    k_np = params["k"]               # (H,W) == (Ny,Nx)
+    blob_np = params["_source_blob"] # (H,W)
+    a_out_np = params["_a_out"]      # (T,)
 
     if a_out_np.shape[0] != T:
-        raise ValueError(f"_a_out length {a_out_np.shape[0]} != T {T}. Ensure solver stores the used window.")
+        raise ValueError(f"_a_out length {a_out_np.shape[0]} != T {T}")
 
     k = torch.from_numpy(k_np).float()
     blob = torch.from_numpy(blob_np).float()
     a_out = torch.from_numpy(a_out_np).float()  # (T,)
 
-    # --- k map (static 0..1) ---
-    k_map = ((k - K_MIN) / (K_MAX - K_MIN)).clamp(0.0, 1.0).unsqueeze(0)  # (1,H,W)
+    # --- k map (static 0..1) using NEW allowed range ---
+    k_map = ((k - K_MIN_ALLOWED) / (K_MAX_ALLOWED - K_MIN_ALLOWED)).clamp(0.0, 1.0).unsqueeze(0)
 
     # --- source map (dynamic) ---
-    # Prefer explicit "source_power" if present, else fall back to init_heat.
     source_power = float(params.get("source_power", params["init_heat"]))  # per unit time
-
     a_out = a_out[:, None, None]  # (T,1,1)
     source = (source_power * a_out * blob[None, :, :]).unsqueeze(0)  # (1,T,H,W)
 
-    # --- normalize to 0..1 for conditioning only ---
-    # IMPORTANT: this should NOT depend on save_every if source_power is per-unit-time.
-    SOURCE_POWER_MAX = 500.0  # keep consistent with params_dm_v2 INIT_HEAT_MAX (or set once centrally)
+    # --- normalize for conditioning ---
+    # If you don't store "source_power_max" in params, fallback to 500.0
+    SOURCE_POWER_MAX = float(params.get("source_power_max", 500.0))
     source = (source / max(1e-12, SOURCE_POWER_MAX)).clamp(0.0, 1.0)
 
-    # --- boundary mask (static) ---
+    # --- boundary mask ---
     bmask = torch.zeros((1, H, W), dtype=torch.float32)
     bmask[:, 0, :] = 1
     bmask[:, -1, :] = 1
@@ -64,6 +48,7 @@ def build_cond_from_params(params: dict, T: int, H: int, W: int) -> dict:
     bmask[:, :, -1] = 1
 
     return {"k": k_map, "bmask": bmask, "source": source}
+
 
 class VAEDataset(Dataset):
     """
@@ -86,6 +71,7 @@ class VAEDataset(Dataset):
         f_scaled = self.scaler.forward_np(f)  # (T,2,H,W), no clipping
         x0 = torch.from_numpy(f_scaled).permute(1, 0, 2, 3).float()  # (2,T,H,W)
         return x0
+
 
 class LDMDataset(Dataset):
     """
@@ -123,22 +109,14 @@ class LDMDataset(Dataset):
         f_scaled = self.scaler.forward_np(f)  # no clipping
         x0 = torch.from_numpy(f_scaled).permute(1, 0, 2, 3).float()  # (2,T,H,W)
 
-        T_gt_np = np.asarray(self.raw_T[idx])           # (T,1,H,W) view into read-only memmap
-        T_gt_np = np.ascontiguousarray(T_gt_np.copy()) # make it writable + contiguous
-        T_gt = torch.from_numpy(T_gt_np).permute(1, 0, 2, 3)  # (1,T,H,W), float32 already
+        # (T,1,H,W) view into read-only memmap -> copy to contiguous writable
+        T_gt_np = np.asarray(self.raw_T[idx])
+        T_gt_np = np.ascontiguousarray(T_gt_np.copy())
+        T_gt = torch.from_numpy(T_gt_np).permute(1, 0, 2, 3)  # (1,T,H,W)
 
         cond = build_cond_from_params(self.params_list[idx], self.T, self.H, self.W)
         return x0, cond, T_gt
 
-def collate_fn(batch):
-    x0s, conds = zip(*batch)
-    x0_b = torch.stack(x0s, dim=0)  # (B,2,T,H,W)
-
-    k_b      = torch.stack([c["k"] for c in conds], dim=0)        # (B,1,H,W)
-    bmask_b  = torch.stack([c["bmask"] for c in conds], dim=0)    # (B,1,H,W)
-    source_b = torch.stack([c["source"] for c in conds], dim=0)   # (B,1,T,H,W)
-
-    return x0_b, {"k": k_b, "bmask": bmask_b, "source": source_b}
 
 def load_or_generate_heat_flux(
     H: int,
@@ -146,9 +124,11 @@ def load_or_generate_heat_flux(
     T: int,
     B: int,
     data_root: str = "data/heat_conduction",
-    include_T: bool = False,   # <-- NEW
+    include_T: bool = False,
+    save_every: int = 128,   # make explicit so cache is consistent if you change it later
+    seed: int = 0,
 ):
-    data_dir = os.path.join(data_root, f"vae_cache_new_physics_{H}x{W}_T{T}_B{B}")
+    data_dir = os.path.join(data_root, f"vae_cache_{H}x{W}_T{T}_B{B}")
     flux_path = os.path.join(data_dir, "raw_flux.npy")
     T_path = os.path.join(data_dir, "raw_T.npy")
     params_path = os.path.join(data_dir, "params_list.pkl")
@@ -172,46 +152,35 @@ def load_or_generate_heat_flux(
     print("Generating heat conduction data...")
     os.makedirs(data_dir, exist_ok=True)
 
-    if include_T:
-        data, raw_flux, params_list = generate_new_heat_data(
-            Nx=W, Ny=H,
-            max_samples=B,
-            time_steps=T,
-            save_every=8,
-            return_params=True,
-            return_flux=True,
-            return_data=True,   # <-- NEW capability
-            seed=0,
-        )
-        raw_flux = raw_flux.astype(np.float32)
-        raw_T = data[:, :, 0:1].astype(np.float32)  # (B,T,1,H,W)
+    # NOTE: your params.generate_new_heat_data already returns `data`
+    # whenever return_flux=True. There is NO return_data flag in your current params.py.
+    data, raw_flux, params_list = generate_new_heat_data(
+        Nx=W, Ny=H,
+        max_samples=B,
+        time_steps=T,
+        save_every=save_every,
+        return_params=True,
+        return_flux=True,
+        seed=seed,
+    )
 
-        np.save(flux_path, raw_flux)
+    raw_flux = raw_flux.astype(np.float32)
+    np.save(flux_path, raw_flux)
+
+    with open(params_path, "wb") as f:
+        pickle.dump(params_list, f)
+
+    if include_T:
+        raw_T = data[:, :, 0:1].astype(np.float32)  # (B,T,1,H,W)
         np.save(T_path, raw_T)
-        with open(params_path, "wb") as f:
-            pickle.dump(params_list, f)
 
         raw_flux = np.load(flux_path, mmap_mode="r")
         raw_T = np.load(T_path, mmap_mode="r")
         return raw_flux, raw_T, params_list
 
-    # include_T == False (old behavior)
-    _raw_obs, raw_flux, params_list = generate_new_heat_data(
-        Nx=W, Ny=H,
-        max_samples=B,
-        time_steps=T,
-        save_every=8,
-        return_params=True,
-        return_flux=True,
-        seed=0,
-    )
-    raw_flux = raw_flux.astype(np.float32)
-    np.save(flux_path, raw_flux)
-    with open(params_path, "wb") as f:
-        pickle.dump(params_list, f)
-
     raw_flux = np.load(flux_path, mmap_mode="r")
     return raw_flux, params_list
+
 
 def collate_fn_ldm_T(batch):
     # batch items: (x0, cond, T_gt)
@@ -227,9 +196,10 @@ def collate_fn_ldm_T(batch):
     cond_b = {"k": k_b, "bmask": bmask_b, "source": source_b}
     return x0_b, cond_b, T_b
 
+
 def ldm_dataloader(
     raw_flux: np.ndarray,
-    raw_T: np.ndarray,              # <-- NEW
+    raw_T: np.ndarray,
     params_list: list,
     flux_scale: float,
     flux_scale_mode: str,
@@ -255,9 +225,10 @@ def ldm_dataloader(
         drop_last=drop_last,
         persistent_workers=(num_workers > 0),
         prefetch_factor=4 if num_workers > 0 else None,
-        collate_fn=collate_fn_ldm_T,   # <-- IMPORTANT
+        collate_fn=collate_fn_ldm_T,
     )
     return ds, dl
+
 
 def vae_dataloader(
     raw_flux: np.ndarray,
