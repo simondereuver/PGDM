@@ -30,6 +30,8 @@ class Unet(nn.Module, DiffusionInterface):
         ctx_dim: int = 128,
         cond_pool: int = 4,
         patch_size: int = 4,
+        debug_shapes: bool = True,
+        debug_max_forwards: int = 5,
     ):
         super().__init__()
         assert len(channels) >= 2, "Minimum 2 levels required."
@@ -44,6 +46,9 @@ class Unet(nn.Module, DiffusionInterface):
         self.attn_resolutions = attn_resolutions
         self.dropout = dropout
         self.cond_map_channels = cond_map_channels
+        self.debug_shapes = bool(debug_shapes)
+        self.debug_max_forwards = int(debug_max_forwards)
+        self._debug_forward_count = 0
 
         self.input_dims = (in_ch, seq_len, in_dim, in_dim)
 
@@ -87,11 +92,11 @@ class Unet(nn.Module, DiffusionInterface):
 
         # separate projections (don’t mix semantics immediately)
         self.k_proj2d     = nn.Conv2d(1, ctx_dim, kernel_size=1)
-        self.bmask_proj2d = nn.Conv2d(1, ctx_dim, kernel_size=1)
-        self.src_proj3d   = nn.Conv3d(1, ctx_dim, kernel_size=1)
+        self.blob_proj2d  = nn.Conv2d(1, ctx_dim, kernel_size=1)
+        self.spower_proj  = nn.Linear(1, ctx_dim)
 
         # mix AFTER separate encoders
-        self.ctx_mix = nn.Conv3d(ctx_dim * 3, ctx_dim, kernel_size=1)
+        self.ctx_mix = nn.Conv3d(ctx_dim * 2, ctx_dim, kernel_size=1)
 
 
         # start: go from in_ch (this is something from VAE) -> to first layer channels in Unet (channels[0])
@@ -199,8 +204,49 @@ class Unet(nn.Module, DiffusionInterface):
             nn.Conv3d(curr_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1)),
         )
 
+    def _dbg_enabled(self) -> bool:
+        if not self.debug_shapes:
+            return False
+        if self.debug_max_forwards <= 0:
+            return True
+        return self._debug_forward_count <= self.debug_max_forwards
+
+    def _dbg(self, msg: str):
+        if self._dbg_enabled():
+            print(msg)
+
+    def _dbg_tensor_stats(self, name: str, x: torch.Tensor):
+        if not self._dbg_enabled():
+            return
+        xd = x.detach().float()
+        mean = float(xd.mean())
+        std = float(xd.std())
+        rms = float((xd.pow(2).mean()).sqrt())
+        maxabs = float(xd.abs().max())
+        self._dbg(
+            f"[UNet][stats] {name}: mean={mean:.4e} std={std:.4e} rms={rms:.4e} max|x|={maxabs:.4e}"
+        )
+
+    def _dbg_delta_stats(self, name: str, x_in: torch.Tensor, x_out: torch.Tensor):
+        if not self._dbg_enabled():
+            return
+        xi = x_in.detach().float()
+        xo = x_out.detach().float()
+        d = xo - xi
+        in_rms = float((xi.pow(2).mean()).sqrt())
+        out_rms = float((xo.pow(2).mean()).sqrt())
+        d_rms = float((d.pow(2).mean()).sqrt())
+        ratio = d_rms / (in_rms + 1e-12)
+        self._dbg(
+            f"[UNet][delta] {name}: in_rms={in_rms:.4e} out_rms={out_rms:.4e} delta_rms={d_rms:.4e} delta/in={ratio:.4e}"
+        )
+
     def forward(self, x, sigma, cond=None):
         B = x.shape[0]
+        self._debug_forward_count += 1
+
+        self._dbg("=" * 90)
+        self._dbg(f"[UNet][forward #{self._debug_forward_count}] x={tuple(x.shape)} sigma={tuple(sigma.shape)}")
 
         # sigma -> (B,) for embedding
         if sigma.dim() == 0:
@@ -210,6 +256,7 @@ class Unet(nn.Module, DiffusionInterface):
 
         assert self.sig_embed is not None, "Set sig_embed=SigmaEmbedderSinCos(temb_ch)"
         temb = self.sig_embed(B, sigma_vec)  # (B, temb_ch)
+        self._dbg(f"[UNet] temb={tuple(temb.shape)}")
 
         #if cond is not None and isinstance(cond, dict) and "vec" in cond:
             #cvec = cond["vec"]
@@ -234,54 +281,142 @@ class Unet(nn.Module, DiffusionInterface):
 
         ctx_by_res = {}
         if cond is not None and isinstance(cond, dict):
+            self._dbg(f"[UNet] cond keys={sorted(list(cond.keys()))}")
             k = cond["k"].to(device=x.device, dtype=x.dtype)             # (B,1,H,W)
-            bmask = cond["bmask"].to(device=x.device, dtype=x.dtype)     # (B,1,H,W)
-            source = cond["source"].to(device=x.device, dtype=x.dtype)   # (B,1,T,H,W)
-            ctx_by_res = self._build_ctx_tokens(k=k, bmask=bmask, source=source)
+            blob_in = cond.get("blob")
+            if blob_in is None:
+                raise KeyError("cond must include 'blob'")
+            blob = blob_in.to(device=x.device, dtype=x.dtype)            # (B,1,H,W)
+            spower = cond.get("spower", None)
+            if spower is not None:
+                spower = spower.to(device=x.device, dtype=x.dtype)       # (B,1)
+            self._dbg(f"[UNet] cond[k]={tuple(k.shape)} cond[blob]={tuple(blob.shape)} cond[spower]={None if spower is None else tuple(spower.shape)}")
+            ctx_by_res = self._build_ctx_tokens(k=k, blob=blob, seq_len=x.shape[2], spower=spower)
+            for r in sorted(ctx_by_res.keys()):
+                self._dbg(f"[UNet] ctx_by_res[{r}]={tuple(ctx_by_res[r].shape)}")
+        else:
+            self._dbg("[UNet] cond is None or not dict; cross-attention will be skipped")
 
         # start
         h = self.conv_in(x)
+        self._dbg(f"[UNet] conv_in -> {tuple(h.shape)}")
 
         # downsample: skip once per level
         skips = []
         for i, (level_blocks, down) in enumerate(zip(self.down_blocks, self.downsamples)):
-            for block in level_blocks:
+            self._dbg(f"[UNet][down L{i}] enter h={tuple(h.shape)}")
+            for j, block in enumerate(level_blocks):
+                bname = block.__class__.__name__
                 if isinstance(block, CrossAttnBlock3D):
                     ctx = self._pick_ctx(ctx_by_res, h.shape[-1])
+                    self._dbg(f"[UNet][down L{i} B{j}] {bname} in={tuple(h.shape)} ctx={None if ctx is None else tuple(ctx.shape)}")
                     if ctx is not None:
+                        h_before = h
+                        n_q = h.shape[2] * h.shape[3] * h.shape[4]
+                        n_kv = ctx.shape[1]
+                        self._dbg(
+                            f"[UNet][down L{i} B{j}] CrossAttn roles: Q<-x tokens={n_q}, K/V<-ctx tokens={n_kv}, heads={block.num_heads}"
+                        )
                         h = block(h, ctx)
+                        self._dbg(f"[UNet][down L{i} B{j}] {bname} out={tuple(h.shape)}")
+                        self._dbg_delta_stats(f"down L{i} B{j} CrossAttnBlock3D", h_before, h)
                 else:
+                    self._dbg(f"[UNet][down L{i} B{j}] {bname} in={tuple(h.shape)}")
+                    h_before = h
                     h = block(h, temb)
+                    self._dbg(f"[UNet][down L{i} B{j}] {bname} out={tuple(h.shape)}")
+                    if isinstance(block, SpatialAttnBlock):
+                        heads = block.attn.num_heads
+                        self._dbg(f"[UNet][down L{i} B{j}] SpatialAttn heads={heads}, per-frame tokens={h.shape[-2] * h.shape[-1]}")
+                        self._dbg_delta_stats(f"down L{i} B{j} SpatialAttnBlock", h_before, h)
+                    elif isinstance(block, TemporalAttnBlock):
+                        heads = block.attn.num_heads
+                        self._dbg(f"[UNet][down L{i} B{j}] TemporalAttn heads={heads}, sequence tokens={h.shape[2]}")
+                        self._dbg_delta_stats(f"down L{i} B{j} TemporalAttnBlock", h_before, h)
             if i < len(self.channels) - 1:   # don't store bottom skip
                 skips.append(h)  # one skip per level
+                self._dbg(f"[UNet][down L{i}] push skip={tuple(h.shape)}")
+            else:
+                self._dbg(f"[UNet][down L{i}] bottom level (no skip push)")
+            h_before_down = h
             h = down(h)          # downsample
+            self._dbg(f"[UNet][down L{i}] downsample {tuple(h_before_down.shape)} -> {tuple(h.shape)}")
 
         # bottleneck
+        self._dbg(f"[UNet][mid] enter {tuple(h.shape)}")
         h = self.mid1(h, temb)
+        self._dbg(f"[UNet][mid] mid1 -> {tuple(h.shape)}")
+        h_before = h
         h = self.mid_spatial_attn(h)
+        self._dbg(f"[UNet][mid] SpatialAttnBlock -> {tuple(h.shape)}")
+        self._dbg(f"[UNet][mid] SpatialAttn heads={self.mid_spatial_attn.attn.num_heads}, per-frame tokens={h.shape[-2] * h.shape[-1]}")
+        self._dbg_delta_stats("mid SpatialAttnBlock", h_before, h)
+        h_before = h
         h = self.mid_temporal_attn(h)
+        self._dbg(f"[UNet][mid] TemporalAttnBlock -> {tuple(h.shape)}")
+        self._dbg(f"[UNet][mid] TemporalAttn heads={self.mid_temporal_attn.attn.num_heads}, sequence tokens={h.shape[2]}")
+        self._dbg_delta_stats("mid TemporalAttnBlock", h_before, h)
         if ctx_by_res:
             ctx = self._pick_ctx(ctx_by_res, h.shape[-1])
+            self._dbg(f"[UNet][mid] CrossAttnBlock3D in={tuple(h.shape)} ctx={None if ctx is None else tuple(ctx.shape)}")
             if ctx is not None:
+                h_before = h
+                n_q = h.shape[2] * h.shape[3] * h.shape[4]
+                n_kv = ctx.shape[1]
+                self._dbg(
+                    f"[UNet][mid] CrossAttn roles: Q<-x tokens={n_q}, K/V<-ctx tokens={n_kv}, heads={self.mid_cross_attn.num_heads}"
+                )
                 h = self.mid_cross_attn(h, ctx)
+                self._dbg(f"[UNet][mid] CrossAttnBlock3D out={tuple(h.shape)}")
+                self._dbg_delta_stats("mid CrossAttnBlock3D", h_before, h)
         h = self.mid2(h, temb)
+        self._dbg(f"[UNet][mid] mid2 -> {tuple(h.shape)}")
         #if ctx_by_res:
         #    print("ctx resolutions:", sorted(ctx_by_res.keys()), "curr_res:", h.shape[-1], "ctx shape:", self._pick_ctx(ctx_by_res, h.shape[-1]).shape, "Non empty shapes means cross-attn is being fed tokens")
 
         # upsample: pop one skip per level
-        for up, level_blocks in zip(self.upsamples, self.up_blocks):
+        for i, (up, level_blocks) in enumerate(zip(self.upsamples, self.up_blocks)):
+            self._dbg(f"[UNet][up L{i}] enter h={tuple(h.shape)}")
+            h_before_up = h
             h = up(h)
+            self._dbg(f"[UNet][up L{i}] upsample {tuple(h_before_up.shape)} -> {tuple(h.shape)}")
             skip = skips.pop()  # pop corresponding skip
+            self._dbg(f"[UNet][up L{i}] pop skip={tuple(skip.shape)}")
             h = torch.cat([h, skip], dim=1)
-            for block in level_blocks:
+            self._dbg(f"[UNet][up L{i}] concat -> {tuple(h.shape)}")
+            for j, block in enumerate(level_blocks):
+                bname = block.__class__.__name__
                 if isinstance(block, CrossAttnBlock3D):
                     ctx = self._pick_ctx(ctx_by_res, h.shape[-1])
+                    self._dbg(f"[UNet][up L{i} B{j}] {bname} in={tuple(h.shape)} ctx={None if ctx is None else tuple(ctx.shape)}")
                     if ctx is not None:
+                        h_before = h
+                        n_q = h.shape[2] * h.shape[3] * h.shape[4]
+                        n_kv = ctx.shape[1]
+                        self._dbg(
+                            f"[UNet][up L{i} B{j}] CrossAttn roles: Q<-x tokens={n_q}, K/V<-ctx tokens={n_kv}, heads={block.num_heads}"
+                        )
                         h = block(h, ctx)
+                        self._dbg(f"[UNet][up L{i} B{j}] {bname} out={tuple(h.shape)}")
+                        self._dbg_delta_stats(f"up L{i} B{j} CrossAttnBlock3D", h_before, h)
                 else:
+                    self._dbg(f"[UNet][up L{i} B{j}] {bname} in={tuple(h.shape)}")
+                    h_before = h
                     h = block(h, temb)
+                    self._dbg(f"[UNet][up L{i} B{j}] {bname} out={tuple(h.shape)}")
+                    if isinstance(block, SpatialAttnBlock):
+                        heads = block.attn.num_heads
+                        self._dbg(f"[UNet][up L{i} B{j}] SpatialAttn heads={heads}, per-frame tokens={h.shape[-2] * h.shape[-1]}")
+                        self._dbg_delta_stats(f"up L{i} B{j} SpatialAttnBlock", h_before, h)
+                    elif isinstance(block, TemporalAttnBlock):
+                        heads = block.attn.num_heads
+                        self._dbg(f"[UNet][up L{i} B{j}] TemporalAttn heads={heads}, sequence tokens={h.shape[2]}")
+                        self._dbg_delta_stats(f"up L{i} B{j} TemporalAttnBlock", h_before, h)
 
-        return self.out_layer(h)
+        out = self.out_layer(h)
+        self._dbg(f"[UNet] out_layer -> {tuple(out.shape)}")
+        self._dbg("=" * 90)
+        return out
 
     def _ctx_downsample(self, m: torch.Tensor, target_res: int) -> torch.Tensor:
         """
@@ -311,43 +446,58 @@ class Unet(nn.Module, DiffusionInterface):
     #        ctx_by_res[r] = ctx
     #    return ctx_by_res
 
-    def _build_ctx_tokens(self, *, k: torch.Tensor, bmask: torch.Tensor, source: torch.Tensor) -> dict[int, torch.Tensor]:
+    def _build_ctx_tokens(
+        self,
+        *,
+        k: torch.Tensor,
+        blob: torch.Tensor,
+        seq_len: int,
+        spower: torch.Tensor | None = None,
+    ) -> dict[int, torch.Tensor]:
         # k:     (B,1,H,W)     static
-        # bmask: (B,1,H,W)     static
-        # source:(B,1,T,H,W)   dynamic
+        # blob:  (B,1,H,W)     static
+        # seq_len: sequence length from model input
         ctx_by_res = {}
-        B, _, T, H, W = source.shape
+        B = k.shape[0]
+
+        if spower is None:
+            spower = torch.zeros((B, 1), device=k.device, dtype=k.dtype)
+        elif spower.ndim == 1:
+            spower = spower[:, None]
 
         for r in self.ctx_resolutions:
             k_r = self._ds_area_2d(k, r)         # (B,1,r,r)
-            b_r = self._ds_bmask_2d(bmask, r)    # (B,1,r,r)
-            s_r = self._ds_area_3d_time_as_batch(source, r).clamp(0.0, 1.0)  # (B,1,T,r,r)
+            blob_r = self._ds_blob_2d(blob, r)   # (B,1,r,r)
 
             k_feat = self.k_proj2d(k_r)          # (B,ctx_dim,r,r)
-            b_feat = self.bmask_proj2d(b_r)      # (B,ctx_dim,r,r)
-            s_feat = self.src_proj3d(s_r)        # (B,ctx_dim,T,r,r)
+            blob_feat = self.blob_proj2d(blob_r) # (B,ctx_dim,r,r)
 
-            k_feat = k_feat[:, :, None].expand(-1, -1, T, -1, -1)
-            b_feat = b_feat[:, :, None].expand(-1, -1, T, -1, -1)
+            k_feat = k_feat[:, :, None].expand(-1, -1, seq_len, -1, -1)
+            blob_feat = blob_feat[:, :, None].expand(-1, -1, seq_len, -1, -1)
 
-            m = self.ctx_mix(torch.cat([s_feat, k_feat, b_feat], dim=1))  # (B,ctx_dim,T,r,r)
+            m = self.ctx_mix(torch.cat([k_feat, blob_feat], dim=1))  # (B,ctx_dim,seq_len,r,r)
+
+            # scalar source power embedding (broadcast over space/time)
+            sp_feat = self.spower_proj(spower).to(dtype=m.dtype)          # (B,ctx_dim)
+            sp_feat = sp_feat[:, :, None, None, None]                     # (B,ctx_dim,1,1,1)
+            m = m + sp_feat
 
             # ---- NEW: add temporal embedding (unique per t) ----
-            if T > self.ctx_time_emb.num_embeddings:
+            if seq_len > self.ctx_time_emb.num_embeddings:
                 raise ValueError(
-                    f"T={T} exceeds ctx_time_emb size={self.ctx_time_emb.num_embeddings}. "
+                    f"seq_len={seq_len} exceeds ctx_time_emb size={self.ctx_time_emb.num_embeddings}. "
                     f"Increase seq_len in Unet(...) or use a larger embedding."
                 )
 
-            t_ids = torch.arange(T, device=m.device)                      # (T,)
-            t_emb = self.ctx_time_emb(t_ids).to(dtype=m.dtype)            # (T, ctx_dim)
-            t_emb = t_emb.transpose(0, 1)[None, :, :, None, None]         # (1, ctx_dim, T, 1, 1)
-            m = m + t_emb                                                 # broadcast over (B,ctx_dim,T,r,r)
+            t_ids = torch.arange(seq_len, device=m.device)                 # (seq_len,)
+            t_emb = self.ctx_time_emb(t_ids).to(dtype=m.dtype)             # (seq_len, ctx_dim)
+            t_emb = t_emb.transpose(0, 1)[None, :, :, None, None]          # (1, ctx_dim, seq_len, 1, 1)
+            m = m + t_emb                                                  # broadcast over (B,ctx_dim,seq_len,r,r)
 
             # spatial pos enc (your existing learned per-(r,r) grid)
             m = self.ctx_pos[str(r)](m)
 
-            ctx_by_res[r] = rearrange(m, "b d t h w -> b (t h w) d")       # (B, T*r*r, ctx_dim)
+            ctx_by_res[r] = rearrange(m, "b d t h w -> b (t h w) d")        # (B, seq_len*r*r, ctx_dim)
 
         return ctx_by_res
 
@@ -355,7 +505,7 @@ class Unet(nn.Module, DiffusionInterface):
         # x: (B,1,H,W) -> (B,1,r,r)
         return F.interpolate(x, size=(r, r), mode="area")
 
-    def _ds_bmask_2d(self, x: torch.Tensor, r: int) -> torch.Tensor:
+    def _ds_blob_2d(self, x: torch.Tensor, r: int) -> torch.Tensor:
         # x: (B,1,H,W) binary-ish. Prefer max-pool when divisible; else nearest.
         B, C, H, W = x.shape
         if H % r == 0 and W % r == 0:

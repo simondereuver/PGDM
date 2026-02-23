@@ -142,15 +142,14 @@ def generate_heat_conduction_data(
         Iy = slice(1, -1)
         Ix = slice(1, -1)
 
-        # ----- Source semantics FIX -----
-        # init_heat is now interpreted as "source strength per unit time".
-        # So S = init_heat * a(t) * blob, and update uses dt * S.
-        init_heat_rate = float(params["init_heat"])  # units: temperature / time (conceptually)
+        # ----- Source semantics -----
+        # source_power is total power per unit time (conceptually)
+        source_power = float(params["source_power"])
 
         for m in range(internal_steps):
             # --- source (per unit time) ---
             amp = float(a_internal[m])
-            source = (init_heat_rate * amp) * blob_yx  # (Ny, Nx) == S(x,t), NOT divided by dt
+            source = (source_power * amp) * blob_yx  # (Ny, Nx) == S(x,t), NOT divided by dt
 
             # --- Vectorized fluxes on interior ---
             Tc = T[Iy, Ix]

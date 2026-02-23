@@ -15,11 +15,51 @@ DT_SAFETY = 0.8        # safety factor for dt scheme
 def compute_dt_global(dx: float, k_max_allowed: float = K_MAX_ALLOWED) -> float:
     """
     Global dt chosen for stability of explicit scheme using the worst-case conductivity.
-    Matches your previous formula:
         dt = 0.8 * (dx^2 / (8 * k_max))
     but now k_max is fixed to k_max_allowed for all samples.
     """
     return float(DT_SAFETY * (dx**2 / (8.0 * float(k_max_allowed))))
+
+def _make_patchy_k(
+    rng: np.random.Generator,
+    Ny: int,
+    Nx: int,
+    *,
+    base_k: float,
+    n_patches_y: int = 2,
+    n_patches_x: int = 2,
+    mult_range: tuple[float, float] = (0.4, 2.5),
+    jitter: bool = True,
+) -> np.ndarray:
+    """
+    Piecewise-constant patchy conductivity field.
+    Safe for solver because final k is clipped into [K_MIN_ALLOWED, K_MAX_ALLOWED].
+    """
+    k = np.ones((Ny, Nx), dtype=np.float32) * float(base_k)
+
+    # patch boundaries
+    # optionally jitter boundaries a bit so patches aren't always identical shapes
+    ys = np.linspace(0, Ny, n_patches_y + 1, dtype=int)
+    xs = np.linspace(0, Nx, n_patches_x + 1, dtype=int)
+
+    if jitter and n_patches_y > 1:
+        for i in range(1, n_patches_y):
+            ys[i] = int(np.clip(ys[i] + rng.integers(-Ny // 16, Ny // 16 + 1), 1, Ny - 1))
+        ys = np.sort(ys)
+    if jitter and n_patches_x > 1:
+        for i in range(1, n_patches_x):
+            xs[i] = int(np.clip(xs[i] + rng.integers(-Nx // 16, Nx // 16 + 1), 1, Nx - 1))
+        xs = np.sort(xs)
+
+    # apply per-patch multiplicative factors
+    for py in range(n_patches_y):
+        for px in range(n_patches_x):
+            y0, y1 = ys[py], ys[py + 1]
+            x0, x1 = xs[px], xs[px + 1]
+            mult = float(rng.uniform(*mult_range))
+            k[y0:y1, x0:x1] *= mult
+
+    return k.astype(np.float32)
 
 def generate_new_heat_data(
     Nx,
@@ -32,18 +72,21 @@ def generate_new_heat_data(
     return_flux: bool = False,
     seed: int = 0,
     # sampling ranges
-    init_heat_range=(100.0, 500.0),
+    source_power_range=(100.0, 500.0), #renamed from init_heat_range
     base_k_range=(K_MIN_ALLOWED, K_MAX_ALLOWED),
     base_temp_range=(0.0, 50.0),
     r_pix_range=(6.0, 18.0),
-    allow_k_blob: bool = True,
+    # k patches
+    k_patch_mode: str = "patches",              # "patches" or "uniform"
+    n_k_patches=(2, 2),                         # (py, px)
+    k_mult_range=(0.4, 2.5),
 ):
     """
     Random sampling version:
       - blob ALWAYS centered
       - radius varies
-      - blob normalized by sum => init_heat = total power per unit time
-      - heterogeneous k still supported
+      - blob SUM-normalized -> source_power is total power per unit time
+      - conductivity can be patchy (piecewise constant) but always clipped for stability
     """
 
     dx = float(dx)
@@ -62,50 +105,62 @@ def generate_new_heat_data(
         params["Ny"] = int(Ny)
         params["dx"] = float(dx)
 
-        # --- Random init heat (total power per unit time) ---
-        params["init_heat"] = float(rng.uniform(*init_heat_range))
+        # --- Source power (total power per unit time) ---
+        params["source_power"] = float(rng.uniform(*source_power_range))
 
-        # --- Always continuous / constant if that’s what you want ---
+        # --- Constant source over full duration ---
         params["source_time_mode"] = "constant"
         params["source_continuous"] = True
 
-        # --- Always centered ---
-        params["source_pos"] = (cx, cy)
+        # --- Blob position + size ---
+        params["source_pos_xy"] = (cx, cy)
 
         # --- Vary blob size ---
         r = float(rng.uniform(*r_pix_range))
-        params["source_sigma_pix"] = r  # keep your naming, even though it's radius now
+        params["blob_radius_pix"] = r
 
-        # --- k field (heterogeneous) ---
+        # --- Blob geometry: uniform disk, centered ---
+        blob_mask = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)  # (Ny,Nx) 0/1
+        params["blob_mask"] = blob_mask  # for conditioning (geometry/position/size)
+
+        # --- Solver blob should be SUM-normalized (so source_power is total power) ---
+        blob_norm = blob_mask / (float(blob_mask.sum()) + 1e-12)
+        params["_source_blob"] = blob_norm.astype(np.float32)
+
+        # --- Conductivity field ---
         base_k = float(rng.uniform(*base_k_range))
-        k = np.ones((Ny, Nx), dtype=np.float32) * base_k  # NOTE: (Ny,Nx)
-
-        if allow_k_blob and rng.random() < 0.7:
-            y0 = int(rng.integers(10, max(11, Ny - 20)))
-            x0 = int(rng.integers(10, max(11, Nx - 20)))
-            h = int(rng.integers(5, 25))
-            w = int(rng.integers(5, 25))
-            y1 = min(Ny, y0 + h)
-            x1 = min(Nx, x0 + w)
-            k[y0:y1, x0:x1] *= float(rng.uniform(0.2, 3.0))
+        if k_patch_mode == "uniform":
+            k = np.ones((Ny, Nx), dtype=np.float32) * base_k
+        elif k_patch_mode == "patches":
+            py, px = int(n_k_patches[0]), int(n_k_patches[1])
+            k = _make_patchy_k(
+                rng, Ny, Nx,
+                base_k=base_k,
+                n_patches_y=py,
+                n_patches_x=px,
+                mult_range=k_mult_range,
+                jitter=True,
+            )
+        else:
+            raise ValueError(f"Unknown k_patch_mode={k_patch_mode}")
+        #print(k)
 
         k = np.clip(k, K_MIN_ALLOWED, K_MAX_ALLOWED).astype(np.float32)
         params["k"] = k
 
-        # --- initial temperature ---
+        # --- Initial temperature ---
         base_temp = float(rng.uniform(*base_temp_range))
         params["temp"] = (np.ones((Ny, Nx), dtype=np.float32) * base_temp).astype(np.float32)
 
-        # --- dt (global) ---
+        # --- dt (global, stable for max k) ---
         params["dt"] = float(dt_global)
         params["save_every"] = int(save_every)
         params["dt_saved"] = float(dt_saved_global)
         params["seed"] = int(rng.integers(0, 2**31 - 1))
 
-        # --- source blob: uniform disk, centered, SUM-normalized ---
-        blob = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)
-        blob = blob / (float(blob.sum()) + 1e-12)   # <<<<<< THE IMPORTANT LINE
-        params["_source_blob"] = blob
+        # Optional metadata for conditioning normalization
+        params["source_power_max"] = float(source_power_range[1])
+        params["r_pix_minmax"] = (float(r_pix_range[0]), float(r_pix_range[1]))
 
         params_list.append(params)
 
@@ -128,7 +183,6 @@ def generate_new_heat_data(
     if return_params:
         return data, params_list
     return data
-
 
 import time
 import matplotlib.pyplot as plt

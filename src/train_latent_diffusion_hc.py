@@ -13,7 +13,7 @@ from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
-from src.diffusion.physics_loss.hc_loss import hc_physics_loss
+# from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 
 
@@ -116,6 +116,62 @@ def make_subset_loader(
     return subset, dl
 
 
+def _shuffle_cond_batch(cond: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Shuffle conditioning across batch dimension for sensitivity checks."""
+    bsz = next(iter(cond.values())).shape[0]
+    perm = torch.randperm(bsz, device=next(iter(cond.values())).device)
+    return {k: v[perm] for k, v in cond.items()}
+
+
+def _zero_cond_batch(cond: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Zero-out conditioning tensors (same shapes)."""
+    return {k: torch.zeros_like(v) for k, v in cond.items()}
+
+
+@torch.no_grad()
+def compute_cond_sensitivity_metrics(
+    model: torch.nn.Module,
+    x0: torch.Tensor,
+    sigma: torch.Tensor,
+    cond: dict[str, torch.Tensor],
+    eval_batch_cap: int = 4,
+) -> dict[str, float]:
+    """
+    Compare eps predictions under:
+      - true cond
+      - shuffled cond across batch
+      - zero cond
+    Returns absolute and relative MSE deltas wrt base eps.
+    """
+    use_b = min(int(eval_batch_cap), int(x0.shape[0]))
+    x = x0[:use_b]
+    s = sigma[:use_b]
+    c = {k: v[:use_b] for k, v in cond.items()}
+
+    was_training = model.training
+    model.eval()
+
+    eps_base = model.predict_eps(x, s, cond=c)
+    eps_shuf = model.predict_eps(x, s, cond=_shuffle_cond_batch(c))
+    eps_zero = model.predict_eps(x, s, cond=_zero_cond_batch(c))
+
+    base_rms = (eps_base.pow(2).mean().sqrt()).clamp_min(1e-12)
+    mse_shuf = (eps_base - eps_shuf).pow(2).mean()
+    mse_zero = (eps_base - eps_zero).pow(2).mean()
+
+    if was_training:
+        model.train()
+
+    return {
+        "mse_shuf": float(mse_shuf.detach().cpu()),
+        "mse_zero": float(mse_zero.detach().cpu()),
+        "rel_shuf": float((mse_shuf.sqrt() / base_rms).detach().cpu()),
+        "rel_zero": float((mse_zero.sqrt() / base_rms).detach().cpu()),
+        "base_rms": float(base_rms.detach().cpu()),
+        "eval_b": float(use_b),
+    }
+
+
 def main():
     # -------------------
     # Data config
@@ -135,12 +191,21 @@ def main():
     LOGVAR_CLAMP = None #(-10.0, 6.0)           # prevents insane std outliers (optional but recommended)
     LATENT_STATS = {}                    # will be filled by preprocess_batch for logging
 
-    #raw_flux, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
-    raw_flux, raw_T, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, include_T=True, save_every=8, seed=0)
+    # Cond sensitivity probe (helps verify cond affects output)
+    COND_PROBE_EVERY = 50
+    COND_PROBE_BATCH_CAP = 4
+
+    raw_flux, params_list = load_or_generate_heat_flux(
+        H=H, W=W, T=T, B=B,
+        include_T=False,   # physics-off mode
+        save_every=128,
+        seed=0,
+    )
+    # raw_flux, raw_T, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, include_T=True, save_every=128, seed=0)
 
     # Optional subset (still memmap-backed)
     raw_flux = raw_flux[:train_B]
-    raw_T = raw_T[:train_B]
+    # raw_T = raw_T[:train_B]
     params_list = params_list[:train_B]
 
     # Persistent split file (so LDM/val/test are stable across runs)
@@ -163,7 +228,7 @@ def main():
     # -------------------
     # Load VAE + scaler meta (MUST match VAE training)
     # -------------------
-    vae_ckpt = "checkpoints/vae/20260211-181814/vae_last.pt"
+    vae_ckpt = "checkpoints/vae/20260222-181909/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
 
@@ -215,7 +280,8 @@ def main():
     # IMPORTANT: LDMDataset applies scaler.forward_np() (asinh/linear/std) with NO clipping
     base_ds = LDMDataset(
         raw_flux=raw_flux,
-        raw_T=raw_T, 
+        raw_T=None,
+        # raw_T=raw_T,
         params_list=params_list, 
         scaler=scaler, 
         T=T, 
@@ -259,9 +325,9 @@ def main():
         seq_len=T,
         temb_ch=temb_ch,
         sig_embed=sig_embed,
-        channels=[64, 128, 256, 256],
+        channels=[64, 128, 128, 128],
         attn_resolutions=[16, 8],
-        num_res_blocks=2,
+        num_res_blocks=1,
         dropout=0.1,
         cond_map_channels=3,
     ).to(device)
@@ -272,12 +338,12 @@ def main():
     # Preprocess: encode x0 -> mu latents (on the fly)
     # -------------------
     def preprocess_batch(batch, device_):
-        # batch from collate_fn_ldm_T: (x0, cond, T_gt)
-        x0_flux_trans, cond, T_gt = batch
+        # batch from collate_fn_ldm_T in physics-off mode: (x0, cond)
+        x0_flux_trans, cond = batch
 
         x0_flux_trans = x0_flux_trans.to(device_, non_blocking=True)
         cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
-        T_gt = T_gt.to(device_, non_blocking=True)
+        # T_gt = T_gt.to(device_, non_blocking=True)
 
         with torch.no_grad():
             mu, logvar = vae.encoder(x0_flux_trans)
@@ -303,8 +369,8 @@ def main():
             LATENT_STATS["z_std"]  = float(z.std().detach().cpu())
             LATENT_STATS["z_maxabs"] = float(z.abs().max().detach().cpu())
 
-        # Attach for physics only (training_loop will strip before UNet)
-        cond["T_gt"] = T_gt
+        # Attach for physics only (disabled for now)
+        # cond["T_gt"] = T_gt
         return z, cond
 
     # -------------------
@@ -318,25 +384,26 @@ def main():
     # assert all(abs(float(p.get("dt_saved", dt_saved)) - dt_saved) < 1e-12 for p in params_list)
     print("[INFO] dt_saved =", dt_saved)
     
-    physics_fn = hc_physics_loss(
-        decoder=vae.decoder,
-        flux_scale=flux_scale,
-        flux_transform_mode=flux_transform_mode,
-        flux_scaler_eps=flux_scaler_eps,
-        dx=1.0,
-        dt_saved=dt_saved,     # <-- constant from params_list[0]
-        w_bc=1.0,
-        w_pde=0.1,
-        w_fourier=0.1,
-        w_smooth=0.0,
-        band=1,
-        latent_clip=3.0,
-        latent_soft_clip=True,
-        decode_fp32=True,
-    )
+    #physics_fn = hc_physics_loss(
+    #    decoder=vae.decoder,
+    #    flux_scale=flux_scale,
+    #    flux_transform_mode=flux_transform_mode,
+    #    flux_scaler_eps=flux_scaler_eps,
+    #    dx=1.0,
+    #    dt_saved=dt_saved,     # <-- constant from params_list[0]
+    #    w_bc=1.0,
+    #    w_pde=0.1,
+    #    w_fourier=0.1,
+    #    w_smooth=0.0,
+    #    band=1,
+    #    latent_clip=3.0,
+    #    latent_soft_clip=True,
+    #    decode_fp32=True,
+    #)
+    physics_fn = None
 
-    loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
-    physics_name = "hc_loss"
+    loss_cfg = LossConfig(w_data=1.0, w_physics=0.0)
+    physics_name = "none"
 
     # -------------------
     # Logging
@@ -359,22 +426,23 @@ def main():
     )
 
     # Physics ramp (optional, keep as you had)
-    loss_cfg.w_physics = 0.0
-    MAX_W = 0.4
-    WARMUP = 50
-    RAMP = 50
-
-    def phys_w(epoch: int) -> float:
-        if epoch < WARMUP:
-            return 0.0
-        if epoch < WARMUP + RAMP:
-            return MAX_W * (epoch - WARMUP + 1) / RAMP
-        return MAX_W
+    #loss_cfg.w_physics = 0.0
+    #MAX_W = 0.4
+    #WARMUP = 50
+    #RAMP = 50
+#
+    #def phys_w(epoch: int) -> float:
+    #    if epoch < WARMUP:
+    #        return 0.0
+    #    if epoch < WARMUP + RAMP:
+    #        return MAX_W * (epoch - WARMUP + 1) / RAMP
+    #    return MAX_W
 
     steps_per_epoch = len(train_dl)
     batch_seen = 0
 
-    loss_cfg.w_physics = phys_w(0)
+    #loss_cfg.w_physics = phys_w(0)
+    loss_cfg.w_physics = 0.0
     writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
 
     # -------------------
@@ -410,11 +478,41 @@ def main():
             writer.add_scalar("latent/z_std",  LATENT_STATS.get("z_std", 0.0),  st.global_step)
             writer.add_scalar("latent/z_maxabs", LATENT_STATS.get("z_maxabs", 0.0), st.global_step)
 
+            # ---- Conditioning sensitivity probe ----
+            if (
+                COND_PROBE_EVERY > 0
+                and isinstance(st.cond, dict)
+                and (st.global_step % COND_PROBE_EVERY == 0)
+            ):
+                metrics = compute_cond_sensitivity_metrics(
+                    model=model,
+                    x0=st.x0,
+                    sigma=st.sigma,
+                    cond=st.cond,
+                    eval_batch_cap=COND_PROBE_BATCH_CAP,
+                )
+                writer.add_scalar("cond_probe/mse_shuffled", metrics["mse_shuf"], st.global_step)
+                writer.add_scalar("cond_probe/mse_zero", metrics["mse_zero"], st.global_step)
+                writer.add_scalar("cond_probe/rel_shuffled", metrics["rel_shuf"], st.global_step)
+                writer.add_scalar("cond_probe/rel_zero", metrics["rel_zero"], st.global_step)
+                writer.add_scalar("cond_probe/base_rms", metrics["base_rms"], st.global_step)
+
+                print(
+                    f"[COND PROBE step={st.global_step}] "
+                    f"eval_b={int(metrics['eval_b'])} "
+                    f"mse_shuf={metrics['mse_shuf']:.3e} "
+                    f"mse_zero={metrics['mse_zero']:.3e} "
+                    f"rel_shuf={metrics['rel_shuf']:.3e} "
+                    f"rel_zero={metrics['rel_zero']:.3e}"
+                )
+
 
             batch_seen += 1
             if (batch_seen % steps_per_epoch) == 0:
-                next_epoch = batch_seen // steps_per_epoch
-                loss_cfg.w_physics = phys_w(next_epoch)
+                #next_epoch = batch_seen // steps_per_epoch
+                #loss_cfg.w_physics = phys_w(next_epoch)
+                # next_epoch = batch_seen // steps_per_epoch
+                loss_cfg.w_physics = 0.0
                 writer.add_scalar("train/w_physics", loss_cfg.w_physics, st.global_step)
 
     finally:

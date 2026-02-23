@@ -232,14 +232,14 @@ def main():
     # Training
     batch_size = 64
     num_workers = 0 if os.name == "nt" else 4
-    epochs = 200
+    epochs = 150
     beta = 1e-4
     lr = 1e-4
 
     # -------------------
     # Load / generate data
     # -------------------
-    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B)
+    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, save_every=128)
 
     assert raw_flux.shape == (B, T, 2, H, W), f"unexpected raw_flux shape: {raw_flux.shape}"
     assert raw_flux.dtype == np.float32, f"expected float32, got {raw_flux.dtype}"

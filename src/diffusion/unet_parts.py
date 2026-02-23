@@ -51,13 +51,13 @@ class ResnetBlock3D(nn.Module):
         #    nn.Linear(temb_channels, 2 * out_ch),
         #)
 
-        self.temporal_layer = nn.Sequential(
-            Normalize3D(out_ch),
-            nn.SiLU(),
-            torch.nn.Dropout(dropout),
+        #self.temporal_layer = nn.Sequential(
+        #    Normalize3D(out_ch),
+        #    nn.SiLU(),
+        #    torch.nn.Dropout(dropout),
             #temporal conv, we have video tensor (B, C, T, H, W), so kernel is (3,1,1) to only look temporally
-            torch.nn.Conv3d(out_ch, out_ch, kernel_size=(3,1,1), stride=1, padding=(1,0,0)),
-        )
+        #    torch.nn.Conv3d(out_ch, out_ch, kernel_size=(3,1,1), stride=1, padding=(1,0,0)),
+        #)
 
         self.spatial_layer2 = nn.Sequential(
             Normalize3D(out_ch),
@@ -82,7 +82,7 @@ class ResnetBlock3D(nn.Module):
         #shift = shift[:, :, None, None, None]
         #h = h * (1.0 + scale) + shift
 
-        h = self.temporal_layer(h)
+        #h = self.temporal_layer(h)
         h = self.spatial_layer2(h)
         if self.in_ch != self.out_ch:
             x = self.shortcut(x)
