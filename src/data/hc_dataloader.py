@@ -15,37 +15,153 @@ from src.equations.heat_conduction.params import (
 
 from src.data.scaling import FluxScaler
 
+def _norm01(x, lo, hi, eps=1e-12):
+    return (x - lo) / (hi - lo + eps)
+
 def build_cond_from_params(params: dict, T: int, H: int, W: int, debug_cond: bool = False) -> dict:
     """
-    Cross-attn conditioning (STATIC):
-        k:      (1,H,W) normalized 0..1
-        blob:   (1,H,W) binary geometry (0/1) carries size+position
-        spower: (1,)    normalized 0..1 (source power scalar)
+    Returns:
+      maps: (C,H,W) float32
+      vec:  (D,) float32
+
+    Channels (C):
+      0: k_map          in [0,1]
+      1: logk_map       in [0,1]
+      2: invk_map       in [0,1]   (1/k normalized)
+      3: gradk_mag      in [0,1]   (approx)
+      4: blob_bin       in {0,1}
+      5: blob_sdist     in [-1,1]  (signed distance / max(H,W))
+      6: radial_map     in [0,1]   (distance from blob center / maxR)
+      7: source_map     ~ forcing map (spower_norm * blob_norm * H*W), roughly O(1)
+
+    Vector (D):
+      [spower_norm, r_norm, mean_k, std_k, area_frac, source_density]
     """
-    k_np = params["k"]                 # (H,W)
-    blob_mask_np = params["blob_mask"] # (H,W) binary
+    # ---- raw arrays ----
+    k_np = np.asarray(params["k"], dtype=np.float32)                 # (H,W)
+    blob_np = np.asarray(params["blob_mask"], dtype=np.float32)      # (H,W) 0/1
 
-    k = torch.from_numpy(k_np).float()
-    blob = torch.from_numpy(blob_mask_np).float()
+    # safety
+    assert k_np.shape == (H, W), (k_np.shape, H, W)
+    assert blob_np.shape == (H, W), (blob_np.shape, H, W)
 
-    # --- k map normalized 0..1 ---
-    k_map = ((k - K_MIN_ALLOWED) / (K_MAX_ALLOWED - K_MIN_ALLOWED)).clamp(0.0, 1.0).unsqueeze(0)  # (1,H,W)
+    # ---- base maps ----
+    k = torch.from_numpy(k_np).float()  # (H,W)
+    blob = torch.from_numpy((blob_np > 0).astype(np.float32)).float()  # (H,W)
 
-    # --- blob geometry (binary) ---
-    blob = (blob > 0).float().unsqueeze(0)  # (1,H,W)
+    # k in [0,1]
+    k_map = _norm01(k, K_MIN_ALLOWED, K_MAX_ALLOWED).clamp(0.0, 1.0)  # (H,W)
 
-    # --- source power scalar normalized 0..1 ---
+    # log(k) in [0,1]
+    logk = torch.log(k.clamp(min=1e-6))
+    logk_lo = float(math.log(K_MIN_ALLOWED))
+    logk_hi = float(math.log(K_MAX_ALLOWED))
+    logk_map = _norm01(logk, logk_lo, logk_hi).clamp(0.0, 1.0)
+
+    # 1/k in [0,1]
+    invk = (1.0 / k.clamp(min=1e-6))
+    invk_lo = 1.0 / float(K_MAX_ALLOWED)
+    invk_hi = 1.0 / float(K_MIN_ALLOWED)
+    invk_map = _norm01(invk, invk_lo, invk_hi).clamp(0.0, 1.0)
+
+    # grad |∇k| (very cheap finite diffs), normalize by a rough cap
+    # torch.gradient exists, but keep it simple:
+    k_pad = torch.nn.functional.pad(k_map[None, None], (1,1,1,1), mode="replicate")[0,0]  # (H+2,W+2)
+    dx = 0.5 * (k_pad[1:-1, 2:] - k_pad[1:-1, :-2])
+    dy = 0.5 * (k_pad[2:, 1:-1] - k_pad[:-2, 1:-1])
+    gradk_mag = torch.sqrt(dx*dx + dy*dy)
+    # normalize: in practice gradk_mag is small; use a soft scale
+    gradk_mag = (gradk_mag / (gradk_mag.max() + 1e-12)).clamp(0.0, 1.0)
+
+    # ---- blob center + radius ----
+    # center-of-mass (works even if later you randomize position)
+    ys, xs = torch.meshgrid(torch.arange(H), torch.arange(W), indexing="ij")
+    m = blob.sum().clamp(min=1.0)
+    cy = (ys.float() * blob).sum() / m
+    cx = (xs.float() * blob).sum() / m
+
+    # effective radius from area (safer than trusting r_pix if you change generation)
+    area = float(m.item())
+    r_eff = math.sqrt(area / math.pi)  # in pixels
+
+    # radial distance (0..1)
+    dist = torch.sqrt((xs.float() - cx)**2 + (ys.float() - cy)**2)  # (H,W)
+    maxR = float(torch.sqrt(torch.tensor((H-1)**2 + (W-1)**2)).item())
+    radial_map = (dist / (maxR + 1e-12)).clamp(0.0, 1.0)
+
+    # signed distance-ish: (dist - r_eff) normalized to [-1,1]
+    sdist = (dist - float(r_eff)) / (maxR + 1e-12)
+    blob_sdist = sdist.clamp(-1.0, 1.0)
+
+    # ---- spower ----
     spower = float(params.get("source_power", 0.0))
     spower_max = float(params.get("source_power_max", max(spower, 1e-12)))
-    spower_norm = np.clip(spower / spower_max, 0.0, 1.0)
-    spower_t = torch.tensor([spower_norm], dtype=torch.float32)
+    spower_norm = float(np.clip(spower / (spower_max + 1e-12), 0.0, 1.0))
+
+    # blob_norm (sums to 1) for source map
+
+    blob_norm_np = params.get("blob_norm", None)
+    if blob_norm_np is None:
+        blob_norm = blob / (blob.sum() + 1e-12)
+    else:
+        blob_norm = torch.from_numpy(np.asarray(blob_norm_np, dtype=np.float32)).float()
+
+    #blob_norm = blob / (blob.sum() + 1e-12)  # (H,W)
+
+    # source map: scale so values aren’t tiny (multiply by H*W)
+    #source_map = (spower_norm * blob_norm * float(H*W)).clamp(0.0, 10.0)  # (H,W)
+
+    # ---- vector features ----
+    mean_k = float(k_map.mean().item())
+    std_k  = float(k_map.std().item())
+
+    # if you stored r_pix_minmax in params:
+    r_norm = 0.0
+    if "blob_radius_pix" in params and "r_pix_minmax" in params:
+        r = float(params["blob_radius_pix"])
+        r0, r1 = params["r_pix_minmax"]
+        r_norm = float(np.clip((r - r0) / (float(r1 - r0) + 1e-12), 0.0, 1.0))
+
+    area_frac = float(area / float(H * W))
+    source_density = float(spower_norm / (area_frac + 1e-12))  # strong driver of gradients
+
+    cx, cy = params.get("source_pos_xy", (W//2, H//2))
+    cx_norm = float(cx) / float(W - 1)
+    cy_norm = float(cy) / float(H - 1)
+    
+    vec = torch.tensor(
+        [spower_norm, r_norm, mean_k, std_k, area_frac, source_density, cx_norm, cy_norm],
+        dtype=torch.float32
+    )  # (6,)
+
+    # ---- stack maps ----
+    maps = torch.stack([
+        k_map,
+        logk_map,
+        invk_map,
+        gradk_mag,
+        blob,
+        blob_sdist,
+        radial_map,
+        #source_map,
+        blob_norm,
+    ], dim=0).float()  # (C,H,W)
 
     if debug_cond:
-        print("[cond] k_map", tuple(k_map.shape), "min/max", float(k_map.min()), float(k_map.max()), "mean", float(k_map.mean()))
-        print("[cond] blob", tuple(blob.shape), "sum", float(blob.sum()), "nz_frac", float((blob > 0).float().mean()))
-        print("[cond] spower", tuple(spower_t.shape), "val", float(spower_t.item()))
+        print("[cond] maps", tuple(maps.shape), "vec", tuple(vec.shape))
+        for i, name in enumerate(["k","logk","invk","gradk","blob","sdist","radial","source"]):
+            mm = maps[i]
+            print(f"  {name:>6s}: min={float(mm.min()):+.3f} max={float(mm.max()):+.3f} mean={float(mm.mean()):+.3f}")
+        print("  vec:", vec.tolist())
 
-    return {"k": k_map, "blob": blob, "spower": spower_t}
+    return {
+        "maps": maps,              # (C,H,W)
+        "vec": vec,                # (D,)
+        # optional legacy keys if you still want them:
+        "k": k_map.unsqueeze(0),    # (1,H,W)
+        "blob": blob.unsqueeze(0),  # (1,H,W)
+        "spower": torch.tensor([spower_norm], dtype=torch.float32),  # (1,)
+    }
 
 class VAEDataset(Dataset):
     """
@@ -137,7 +253,7 @@ def load_or_generate_heat_flux(
     seed: int = 0,
     generation_chunk_size: int = 32,
 ):
-    data_dir = os.path.join(data_root, f"vae_cache_test_new_cond_{H}x{W}_T{T}_B{B}")
+    data_dir = os.path.join(data_root, f"vae_cache_test_new_cond_blob_rand_pos_{H}x{W}_T{T}_B{B}")
     flux_path = os.path.join(data_dir, "raw_flux.npy")
     T_path = os.path.join(data_dir, "raw_T.npy")
     params_path = os.path.join(data_dir, "params_list.pkl")
@@ -227,11 +343,16 @@ def collate_fn_ldm_T(batch):
 
     x0_b = torch.stack(x0s, dim=0)  # (B,2,T,H,W)
 
-    k_b    = torch.stack([c["k"] for c in conds], dim=0)       # (B,1,H,W)
-    blob_b = torch.stack([c["blob"] for c in conds], dim=0)    # (B,1,H,W)
-    sp_b   = torch.stack([c["spower"] for c in conds], dim=0)  # (B,1)
+    maps_b = torch.stack([c["maps"] for c in conds], dim=0)  # (B,C,H,W)
+    vec_b  = torch.stack([c["vec"]  for c in conds], dim=0)  # (B,D)
 
-    cond_b = {"k": k_b, "blob": blob_b, "spower": sp_b}
+    # keep legacy too if you want debugging
+    k_b    = torch.stack([c["k"] for c in conds], dim=0)          # (B,1,H,W)
+    blob_b = torch.stack([c["blob"] for c in conds], dim=0)       # (B,1,H,W)
+    sp_b   = torch.stack([c["spower"] for c in conds], dim=0)     # (B,1)
+
+    cond_b = {"maps": maps_b, "vec": vec_b, "k": k_b, "blob": blob_b, "spower": sp_b}
+
     if has_T:
         return x0_b, cond_b, T_b
     return x0_b, cond_b

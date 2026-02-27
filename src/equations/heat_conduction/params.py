@@ -72,10 +72,10 @@ def generate_new_heat_data(
     return_flux: bool = False,
     seed: int = 0,
     # sampling ranges
-    source_power_range=(100.0, 500.0), #renamed from init_heat_range
+    source_power_range=(500.0, 1000.0), #renamed from init_heat_range
     base_k_range=(K_MIN_ALLOWED, K_MAX_ALLOWED),
     base_temp_range=(0.0, 50.0),
-    r_pix_range=(6.0, 18.0),
+    r_pix_range=(30, 50),
     # k patches
     k_patch_mode: str = "patches",              # "patches" or "uniform"
     n_k_patches=(2, 2),                         # (py, px)
@@ -113,19 +113,47 @@ def generate_new_heat_data(
         params["source_continuous"] = True
 
         # --- Blob position + size ---
-        params["source_pos_xy"] = (cx, cy)
+        #params["source_pos_xy"] = (cx, cy)
 
         # --- Vary blob size ---
+        #r = float(rng.uniform(*r_pix_range))
+        #params["blob_radius_pix"] = r
+
+        # --- Blob geometry: uniform disk, centered ---
+        #blob_mask = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)  # (Ny,Nx) 0/1
+        #params["blob_mask"] = blob_mask  # for conditioning (geometry/position/size)
+
+        # --- Solver blob should be SUM-normalized (so source_power is total power) ---
+        #blob_norm = blob_mask / (float(blob_mask.sum()) + 1e-12)
+        #params["_source_blob"] = blob_norm.astype(np.float32)
+
+        # --- Blob position + size ---
+        # sample radius first
         r = float(rng.uniform(*r_pix_range))
         params["blob_radius_pix"] = r
 
-        # --- Blob geometry: uniform disk, centered ---
-        blob_mask = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)  # (Ny,Nx) 0/1
-        params["blob_mask"] = blob_mask  # for conditioning (geometry/position/size)
+        # choose a random center that keeps disk inside bounds
+        margin = int(np.ceil(r)) + 1
+        if (Nx - 2 * margin) > 0 and (Ny - 2 * margin) > 0:
+            cx = int(rng.integers(margin, Nx - margin))
+            cy = int(rng.integers(margin, Ny - margin))
+        else:
+            # fallback (if radius too big)
+            cx = int(Nx // 2)
+            cy = int(Ny // 2)
 
-        # --- Solver blob should be SUM-normalized (so source_power is total power) ---
+        params["source_pos_xy"] = (cx, cy)
+
+        # --- Blob geometry: uniform disk ---
+        blob_mask = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)
+        params["blob_mask"] = blob_mask
+
+        # --- Solver blob should be SUM-normalized ---
         blob_norm = blob_mask / (float(blob_mask.sum()) + 1e-12)
         params["_source_blob"] = blob_norm.astype(np.float32)
+
+        # (optional but recommended) keep blob_norm explicitly for conditioning too
+        params["blob_norm"] = params["_source_blob"]
 
         # --- Conductivity field ---
         base_k = float(rng.uniform(*base_k_range))

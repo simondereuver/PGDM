@@ -22,7 +22,7 @@ def Downsample3D(ch):
 #        nn.AvgPool3d(kernel_size=(1,2,2), stride=(1,2,2)),
 #        nn.Conv3d(ch, ch, kernel_size=(1,3,3), padding=(0,1,1)),
 #    )
-
+"""
 class ResnetBlock3D(nn.Module):
     #using SiLU activation here
     def __init__(self, *, in_ch, out_ch=None, conv_shortcut=False,
@@ -88,7 +88,57 @@ class ResnetBlock3D(nn.Module):
             x = self.shortcut(x)
         #no final activation here, dont know why, its done in ResNet paper
         return x + h
+"""
 
+class ResnetBlock3D(nn.Module):
+    def __init__(self, *, in_ch, out_ch=None, conv_shortcut=False,
+                 dropout, temb_channels=512):
+        super().__init__()
+        self.in_ch = in_ch
+        out_ch = in_ch if out_ch is None else out_ch
+        self.out_ch = out_ch
+        self.use_conv_shortcut = conv_shortcut
+
+        # layer 1
+        self.norm1 = Normalize3D(in_ch)
+        self.act1  = nn.SiLU()
+        self.conv1 = nn.Conv3d(in_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1))
+
+        # FiLM: produce (scale, shift)
+        self.temb_proj = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(temb_channels, 2 * out_ch),
+        )
+        # optional stability: start as identity (scale=0, shift=0)
+        nn.init.zeros_(self.temb_proj[-1].weight)
+        nn.init.zeros_(self.temb_proj[-1].bias)
+
+        # layer 2
+        self.norm2 = Normalize3D(out_ch)
+        self.act2  = nn.SiLU()
+        self.drop  = nn.Dropout(dropout)
+        self.conv2 = nn.Conv3d(out_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1))
+
+        if in_ch != out_ch:
+            self.shortcut = nn.Conv3d(in_ch, out_ch, kernel_size=1, stride=1, padding=0)
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x, temb):
+        h = self.conv1(self.act1(self.norm1(x)))
+
+        # scale-shift FiLM on norm2
+        film = self.temb_proj(temb).to(dtype=h.dtype)          # (B, 2*out_ch)
+        scale, shift = film.chunk(2, dim=1)                    # (B,out_ch), (B,out_ch)
+        scale = scale[:, :, None, None, None]
+        shift = shift[:, :, None, None, None]
+
+        h = self.norm2(h)
+        h = h * (1.0 + scale) + shift
+        h = self.conv2(self.drop(self.act2(h)))
+
+        return self.shortcut(x) + h
+        
 #Positional Embeddings
 class PositionalEncoding(nn.Module):
     def __init__(self, C, H, W):

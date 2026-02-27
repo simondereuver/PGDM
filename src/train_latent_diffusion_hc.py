@@ -16,6 +16,288 @@ from src.diffusion.embeddings import SigmaEmbedderSinCos
 # from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 
+import torch
+
+def _shuffle_like(x: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
+    return x[perm]
+
+def _zero_like(x: torch.Tensor) -> torch.Tensor:
+    return torch.zeros_like(x)
+
+def _broadcast_sigma(sigma: torch.Tensor, xt: torch.Tensor) -> torch.Tensor:
+    # sigma: (B,) -> (B,1,1,1,1) to match (B,C,T,H,W)
+    while sigma.ndim < xt.ndim:
+        sigma = sigma[:, None]
+    return sigma
+
+@torch.no_grad()
+def compute_cond_sensitivity_metrics_sigma_binned(
+    *,
+    model: torch.nn.Module,
+    xt: torch.Tensor,                     # (B,C,T,H,W)
+    sigma: torch.Tensor,                  # (B,)
+    cond: dict[str, torch.Tensor],        # contains "maps" (B,Cc,H,W), "vec" (B,D), plus optional extra keys
+    eval_batch_cap: int = 4,
+    sigma_min: float = 0.02,
+    sigma_max: float = 10.0,
+) -> dict:
+    """
+    Sigma-binned conditioning probe (NO sigma override).
+    Splits batch into low/mid/high sigma bins in log-space thirds, then computes:
+      eps rel(all) shuf/zero
+      x0  rel(all) shuf/zero
+      eps rel(maps) shuf/zero
+      eps rel(vec)  shuf/zero
+    """
+
+    was_training = model.training
+    model.eval()
+
+    B = xt.shape[0]
+    sigma = sigma.view(B).detach()
+
+    # ---- sigma stats ----
+    sig_min = float(sigma.min().detach().cpu())
+    sig_med = float(sigma.median().detach().cpu())
+    sig_max = float(sigma.max().detach().cpu())
+
+    # ---- bin thresholds in log-space ----
+    lo = float(torch.log(torch.tensor(sigma_min)).cpu())
+    hi = float(torch.log(torch.tensor(sigma_max)).cpu())
+    t1 = lo + (hi - lo) / 3.0
+    t2 = lo + 2.0 * (hi - lo) / 3.0
+
+    log_s = torch.log(sigma.clamp_min(1e-12))
+    idx_low = torch.nonzero(log_s <= t1, as_tuple=False).view(-1)
+    idx_mid = torch.nonzero((log_s > t1) & (log_s <= t2), as_tuple=False).view(-1)
+    idx_high = torch.nonzero(log_s > t2, as_tuple=False).view(-1)
+
+    bins = {
+        "low": idx_low,
+        "mid": idx_mid,
+        "high": idx_high,
+    }
+
+    # helpers to slice cond
+    def slice_cond(c: dict[str, torch.Tensor], idx: torch.Tensor) -> dict[str, torch.Tensor]:
+        out = {}
+        for k, v in c.items():
+            if torch.is_tensor(v) and v.shape[0] == B:
+                out[k] = v[idx]
+            else:
+                out[k] = v
+        return out
+
+    def compute_one_bin(idx: torch.Tensor) -> dict[str, float] | None:
+        if idx.numel() == 0:
+            return None
+
+        # cap bin size
+        use_n = min(int(eval_batch_cap), int(idx.numel()))
+        idx = idx[:use_n]
+
+        x = xt[idx]
+        s = sigma[idx]
+        c = slice_cond(cond, idx)
+
+        # build permutations for shuffling within this bin
+        perm = torch.randperm(use_n, device=x.device)
+
+        # ---- base ----
+        eps_base = model.predict_eps(x, s, cond=c)
+
+        # all shuffled / all zero
+        c_all_shuf = {}
+        for k, v in c.items():
+            if torch.is_tensor(v) and v.shape[0] == use_n:
+                c_all_shuf[k] = _shuffle_like(v, perm)
+            else:
+                c_all_shuf[k] = v
+
+        c_all_zero = {}
+        for k, v in c.items():
+            if torch.is_tensor(v) and v.shape[0] == use_n:
+                c_all_zero[k] = _zero_like(v)
+            else:
+                c_all_zero[k] = v
+
+        eps_shuf = model.predict_eps(x, s, cond=c_all_shuf)
+        eps_zero = model.predict_eps(x, s, cond=c_all_zero)
+
+        # relative eps deltas
+        base_rms = eps_base.pow(2).mean().sqrt().clamp_min(1e-12)
+        eps_rel_all_shuf = ((eps_base - eps_shuf).pow(2).mean().sqrt() / base_rms)
+        eps_rel_all_zero = ((eps_base - eps_zero).pow(2).mean().sqrt() / base_rms)
+
+        # ---- x0 rel(all) via EDM identity x0_hat = xt - sigma*eps ----
+        s_b = _broadcast_sigma(s, x)
+        x0_base = x - s_b * eps_base
+        x0_shuf = x - s_b * eps_shuf
+        x0_zero = x - s_b * eps_zero
+
+        x0_base_rms = x0_base.pow(2).mean().sqrt().clamp_min(1e-12)
+        x0_rel_all_shuf = ((x0_base - x0_shuf).pow(2).mean().sqrt() / x0_base_rms)
+        x0_rel_all_zero = ((x0_base - x0_zero).pow(2).mean().sqrt() / x0_base_rms)
+
+        # ---- maps-only effect: shuffle/zero ONLY maps (keep vec fixed) ----
+        eps_rel_maps_shuf = torch.tensor(0.0, device=x.device)
+        eps_rel_maps_zero = torch.tensor(0.0, device=x.device)
+        if "maps" in c and torch.is_tensor(c["maps"]):
+            c_maps_shuf = dict(c)
+            c_maps_zero = dict(c)
+            c_maps_shuf["maps"] = _shuffle_like(c["maps"], perm)
+            c_maps_zero["maps"] = _zero_like(c["maps"])
+            eps_maps_shuf = model.predict_eps(x, s, cond=c_maps_shuf)
+            eps_maps_zero = model.predict_eps(x, s, cond=c_maps_zero)
+            eps_rel_maps_shuf = ((eps_base - eps_maps_shuf).pow(2).mean().sqrt() / base_rms)
+            eps_rel_maps_zero = ((eps_base - eps_maps_zero).pow(2).mean().sqrt() / base_rms)
+
+        # ---- vec-only effect: shuffle/zero ONLY vec (keep maps fixed) ----
+        eps_rel_vec_shuf = torch.tensor(0.0, device=x.device)
+        eps_rel_vec_zero = torch.tensor(0.0, device=x.device)
+        if "vec" in c and torch.is_tensor(c["vec"]):
+            c_vec_shuf = dict(c)
+            c_vec_zero = dict(c)
+            c_vec_shuf["vec"] = _shuffle_like(c["vec"], perm)
+            c_vec_zero["vec"] = _zero_like(c["vec"])
+            eps_vec_shuf = model.predict_eps(x, s, cond=c_vec_shuf)
+            eps_vec_zero = model.predict_eps(x, s, cond=c_vec_zero)
+            eps_rel_vec_shuf = ((eps_base - eps_vec_shuf).pow(2).mean().sqrt() / base_rms)
+            eps_rel_vec_zero = ((eps_base - eps_vec_zero).pow(2).mean().sqrt() / base_rms)
+
+        return {
+            "eval_b": float(use_n),
+            "sigma_mean": float(s.mean().detach().cpu()),
+            "sigma_min": float(s.min().detach().cpu()),
+            "sigma_max": float(s.max().detach().cpu()),
+            # names aligned to your print
+            "eps_rel_all_shuf": float(eps_rel_all_shuf.detach().cpu()),
+            "eps_rel_all_zero": float(eps_rel_all_zero.detach().cpu()),
+            "x0_rel_all_shuf": float(x0_rel_all_shuf.detach().cpu()),
+            "x0_rel_all_zero": float(x0_rel_all_zero.detach().cpu()),
+            "eps_rel_maps_shuf": float(eps_rel_maps_shuf.detach().cpu()),
+            "eps_rel_maps_zero": float(eps_rel_maps_zero.detach().cpu()),
+            "eps_rel_vec_shuf": float(eps_rel_vec_shuf.detach().cpu()),
+            "eps_rel_vec_zero": float(eps_rel_vec_zero.detach().cpu()),
+        }
+
+    out = {
+        "sigma_batch": {"min": sig_min, "p50": sig_med, "max": sig_max},
+        "bins": {}
+    }
+
+    for name, idx in bins.items():
+        res = compute_one_bin(idx)
+        if res is not None:
+            out["bins"][name] = res
+
+    if was_training:
+        model.train()
+
+    return out
+
+@torch.no_grad()
+def estimate_latent_norm_stats(
+    dl: DataLoader,
+    vae: torch.nn.Module,
+    device: torch.device,
+    n_batches: int = 200,
+    logvar_clamp=None,
+    use_posterior: bool = False,
+    seed: int = 0,
+):
+    """
+    Estimate normalization stats for the *exact latent tensor* fed to the UNet.
+
+    For your VAE, latents are typically: (B, C=64, 32, 32, 32)
+
+    Returns:
+      global_mean (float), global_std (float),
+      mean_c (np.ndarray shape (C,)), std_c (np.ndarray shape (C,)),
+      batches_used (int), latent_shape (tuple)
+    """
+    vae.eval()
+
+    # Deterministic noise for posterior sampling (if enabled)
+    gen = torch.Generator(device=device).manual_seed(int(seed))
+
+    # Global accumulators (scalar over all elements)
+    tot_n = 0
+    tot_sum = 0.0
+    tot_sumsq = 0.0
+
+    # Per-channel accumulators
+    sum_c = None
+    sumsq_c = None
+    n_c = 0
+
+    used = 0
+    latent_shape = None
+
+    it = iter(dl)
+    for _ in range(int(n_batches)):
+        try:
+            batch = next(it)
+        except StopIteration:
+            break
+        used += 1
+
+        x0_flux_trans, _cond = batch
+        x0_flux_trans = x0_flux_trans.to(device, non_blocking=True)
+
+        mu, logvar = vae.encoder(x0_flux_trans)
+        mu = mu.float()
+        logvar = logvar.float()
+
+        if latent_shape is None:
+            latent_shape = tuple(mu.shape)
+
+        if logvar_clamp is not None:
+            logvar = logvar.clamp(float(logvar_clamp[0]), float(logvar_clamp[1]))
+
+        if use_posterior:
+            std = torch.exp(0.5 * logvar)
+            eps = torch.randn_like(std, generator=gen)
+            z = mu + eps * std
+        else:
+            z = mu
+
+        z = z.float()
+
+        # ---- Global scalar stats ----
+        tot_sum += float(z.sum().double().cpu())
+        tot_sumsq += float((z * z).sum().double().cpu())
+        tot_n += z.numel()
+
+        # ---- Per-channel stats ----
+        # z: (B, C, ...)
+        if z.ndim < 2:
+            raise ValueError(f"Unexpected latent tensor shape: {tuple(z.shape)}")
+
+        dims = (0,) + tuple(range(2, z.ndim))  # sum over batch + all trailing dims
+        z_sum_c = z.sum(dim=dims).double().cpu()
+        z_sumsq_c = (z * z).sum(dim=dims).double().cpu()
+
+        if sum_c is None:
+            sum_c = z_sum_c.clone()
+            sumsq_c = z_sumsq_c.clone()
+        else:
+            sum_c += z_sum_c
+            sumsq_c += z_sumsq_c
+
+        trailing = int(np.prod(z.shape[2:])) if z.ndim > 2 else 1
+        n_c += int(z.shape[0]) * trailing
+
+    global_mean = tot_sum / max(tot_n, 1)
+    global_var = tot_sumsq / max(tot_n, 1) - global_mean * global_mean
+    global_std = float(max(global_var, 1e-12) ** 0.5)
+
+    mean_c = (sum_c / max(n_c, 1)).numpy().astype(np.float32)
+    var_c = (sumsq_c / max(n_c, 1) - (sum_c / max(n_c, 1)) ** 2).numpy()
+    std_c = np.sqrt(np.maximum(var_c, 1e-12)).astype(np.float32)
+
+    return float(global_mean), float(global_std), mean_c, std_c, int(used), latent_shape
+
 
 def make_or_load_split_indices(
     *,
@@ -117,59 +399,157 @@ def make_subset_loader(
 
 
 def _shuffle_cond_batch(cond: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Shuffle conditioning across batch dimension for sensitivity checks."""
-    bsz = next(iter(cond.values())).shape[0]
-    perm = torch.randperm(bsz, device=next(iter(cond.values())).device)
-    return {k: v[perm] for k, v in cond.items()}
+    # pick B from any tensor
+    any_v = next(iter(cond.values()))
+    B = any_v.shape[0]
+    if B < 2:
+        return cond
+
+    device = any_v.device
+    perm = torch.randperm(B, device=device)
+    # reject identity permutation
+    if torch.all(perm == torch.arange(B, device=device)):
+        perm = torch.roll(perm, shifts=1, dims=0)
+
+    out = {}
+    for k, v in cond.items():
+        out[k] = v[perm]
+    return out
 
 
 def _zero_cond_batch(cond: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Zero-out conditioning tensors (same shapes)."""
     return {k: torch.zeros_like(v) for k, v in cond.items()}
 
+def _shuffle_only(cond: dict[str, torch.Tensor], keys: list[str]) -> dict[str, torch.Tensor]:
+    bsz = cond[keys[0]].shape[0]
+    device = cond[keys[0]].device
+    perm = torch.randperm(bsz, device=device)
+    out = {k: v for k, v in cond.items()}
+    for k in keys:
+        out[k] = out[k][perm]
+    return out
+
+def _zero_only(cond: dict[str, torch.Tensor], keys: list[str]) -> dict[str, torch.Tensor]:
+    out = {k: v for k, v in cond.items()}
+    for k in keys:
+        out[k] = torch.zeros_like(out[k])
+    return out
 
 @torch.no_grad()
 def compute_cond_sensitivity_metrics(
     model: torch.nn.Module,
-    x0: torch.Tensor,
-    sigma: torch.Tensor,
+    xt: torch.Tensor,                 # (B,C,T,H,W)
+    sigma: torch.Tensor,              # (B,) or (B,1)
     cond: dict[str, torch.Tensor],
-    eval_batch_cap: int = 4,
+    eval_batch_cap: int = 32,
+    n_shuffles: int = 4,
 ) -> dict[str, float]:
     """
-    Compare eps predictions under:
-      - true cond
-      - shuffled cond across batch
-      - zero cond
-    Returns absolute and relative MSE deltas wrt base eps.
+    Measures how much cond changes model outputs, with lower variance:
+      - full cond vs shuffled cond
+      - full cond vs zero cond
+    Also splits:
+      - maps-only shuffled/zeroed (vec intact)
+      - vec-only shuffled/zeroed (maps intact)
+    Reports effects on eps and on implied x0_hat = xt - sigma*eps.
     """
-    use_b = min(int(eval_batch_cap), int(x0.shape[0]))
-    x = x0[:use_b]
-    s = sigma[:use_b]
+
+    use_b = min(int(eval_batch_cap), int(xt.shape[0]))
+    x = xt[:use_b]
+    s = sigma[:use_b].view(use_b)  # ensure (B,)
     c = {k: v[:use_b] for k, v in cond.items()}
 
     was_training = model.training
     model.eval()
 
+    # Base
     eps_base = model.predict_eps(x, s, cond=c)
-    eps_shuf = model.predict_eps(x, s, cond=_shuffle_cond_batch(c))
-    eps_zero = model.predict_eps(x, s, cond=_zero_cond_batch(c))
+    base_rms = eps_base.pow(2).mean().sqrt().clamp_min(1e-12)
 
-    base_rms = (eps_base.pow(2).mean().sqrt()).clamp_min(1e-12)
-    mse_shuf = (eps_base - eps_shuf).pow(2).mean()
-    mse_zero = (eps_base - eps_zero).pow(2).mean()
+    # Helper: eps -> x0_hat
+    # x = x0 + sigma*eps  =>  x0_hat = x - sigma*eps_hat
+    s_view = s.view(use_b, 1, 1, 1, 1).to(dtype=x.dtype)
+    x0_base = x - s_view * eps_base
+    x0_rms = x0_base.pow(2).mean().sqrt().clamp_min(1e-12)
+
+    def avg_over_shuffles(make_cond_fn):
+        mse_eps_acc = 0.0
+        mse_x0_acc = 0.0
+        for _ in range(int(n_shuffles)):
+            c2 = make_cond_fn(c)
+            eps2 = model.predict_eps(x, s, cond=c2)
+            x0_2 = x - s_view * eps2
+            mse_eps_acc += (eps_base - eps2).pow(2).mean()
+            mse_x0_acc  += (x0_base - x0_2).pow(2).mean()
+        mse_eps = mse_eps_acc / float(n_shuffles)
+        mse_x0  = mse_x0_acc / float(n_shuffles)
+        return mse_eps, mse_x0
+
+    # Decide keys
+    map_keys = [k for k in ["maps"] if k in c]
+    vec_keys = [k for k in ["vec"] if k in c]
+    all_keys = list(set(map_keys + vec_keys))
+
+    # Full shuffle/zero (only over maps+vec; ignores legacy k/blob/spower)
+    def shuf_all(cc): return _shuffle_only(cc, all_keys) if all_keys else cc
+    def zero_all(cc): return _zero_only(cc, all_keys) if all_keys else cc
+
+    mse_shuf, mse_x0_shuf = avg_over_shuffles(shuf_all)
+    mse_zero, mse_x0_zero = avg_over_shuffles(zero_all)
+
+    out = {
+        "eval_b": float(use_b),
+        "base_eps_rms": float(base_rms.cpu()),
+        "base_x0_rms": float(x0_rms.cpu()),
+
+        "mse_eps_shuf_all": float(mse_shuf.cpu()),
+        "mse_eps_zero_all": float(mse_zero.cpu()),
+        "rel_eps_shuf_all": float((mse_shuf.sqrt() / base_rms).cpu()),
+        "rel_eps_zero_all": float((mse_zero.sqrt() / base_rms).cpu()),
+
+        "mse_x0_shuf_all": float(mse_x0_shuf.cpu()),
+        "mse_x0_zero_all": float(mse_x0_zero.cpu()),
+        "rel_x0_shuf_all": float((mse_x0_shuf.sqrt() / x0_rms).cpu()),
+        "rel_x0_zero_all": float((mse_x0_zero.sqrt() / x0_rms).cpu()),
+    }
+
+    # Maps-only
+    if map_keys:
+        mse_m, mse_x0_m = avg_over_shuffles(lambda cc: _shuffle_only(cc, map_keys))
+        mse_m0, mse_x0_m0 = avg_over_shuffles(lambda cc: _zero_only(cc, map_keys))
+        out.update({
+            "mse_eps_shuf_maps": float(mse_m.cpu()),
+            "mse_eps_zero_maps": float(mse_m0.cpu()),
+            "rel_eps_shuf_maps": float((mse_m.sqrt() / base_rms).cpu()),
+            "rel_eps_zero_maps": float((mse_m0.sqrt() / base_rms).cpu()),
+
+            "mse_x0_shuf_maps": float(mse_x0_m.cpu()),
+            "mse_x0_zero_maps": float(mse_x0_m0.cpu()),
+            "rel_x0_shuf_maps": float((mse_x0_m.sqrt() / x0_rms).cpu()),
+            "rel_x0_zero_maps": float((mse_x0_m0.sqrt() / x0_rms).cpu()),
+        })
+
+    # Vec-only
+    if vec_keys:
+        mse_v, mse_x0_v = avg_over_shuffles(lambda cc: _shuffle_only(cc, vec_keys))
+        mse_v0, mse_x0_v0 = avg_over_shuffles(lambda cc: _zero_only(cc, vec_keys))
+        out.update({
+            "mse_eps_shuf_vec": float(mse_v.cpu()),
+            "mse_eps_zero_vec": float(mse_v0.cpu()),
+            "rel_eps_shuf_vec": float((mse_v.sqrt() / base_rms).cpu()),
+            "rel_eps_zero_vec": float((mse_v0.sqrt() / base_rms).cpu()),
+
+            "mse_x0_shuf_vec": float(mse_x0_v.cpu()),
+            "mse_x0_zero_vec": float(mse_x0_v0.cpu()),
+            "rel_x0_shuf_vec": float((mse_x0_v.sqrt() / x0_rms).cpu()),
+            "rel_x0_zero_vec": float((mse_x0_v0.sqrt() / x0_rms).cpu()),
+        })
 
     if was_training:
         model.train()
 
-    return {
-        "mse_shuf": float(mse_shuf.detach().cpu()),
-        "mse_zero": float(mse_zero.detach().cpu()),
-        "rel_shuf": float((mse_shuf.sqrt() / base_rms).detach().cpu()),
-        "rel_zero": float((mse_zero.sqrt() / base_rms).detach().cpu()),
-        "base_rms": float(base_rms.detach().cpu()),
-        "eval_b": float(use_b),
-    }
+    return out
 
 
 def main():
@@ -187,25 +567,28 @@ def main():
     SPLIT_SEED = 42
 
     # --- latent target options ---
-    USE_POSTERIOR_LATENTS = False          # <--- main change
-    LOGVAR_CLAMP = None #(-10.0, 6.0)           # prevents insane std outliers (optional but recommended)
-    LATENT_STATS = {}                    # will be filled by preprocess_batch for logging
+    USE_POSTERIOR_LATENTS = False
+    LOGVAR_CLAMP = None  # e.g. (-10.0, 6.0)
+    LATENT_STATS: dict[str, float] = {}
+
+    # Latent normalization options
+    USE_PER_CHANNEL_NORM = True
+    LAT_NORM_BATCHES = 200  # estimate on first N batches from train loader
+    LAT_NORM_SEED = 0
 
     # Cond sensitivity probe (helps verify cond affects output)
     COND_PROBE_EVERY = 50
-    COND_PROBE_BATCH_CAP = 4
+    COND_PROBE_BATCH_CAP = 32
 
     raw_flux, params_list = load_or_generate_heat_flux(
         H=H, W=W, T=T, B=B,
-        include_T=False,   # physics-off mode
+        include_T=False,  # physics-off mode
         save_every=128,
         seed=0,
     )
-    # raw_flux, raw_T, params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, include_T=True, save_every=128, seed=0)
 
     # Optional subset (still memmap-backed)
     raw_flux = raw_flux[:train_B]
-    # raw_T = raw_T[:train_B]
     params_list = params_list[:train_B]
 
     # Persistent split file (so LDM/val/test are stable across runs)
@@ -228,7 +611,7 @@ def main():
     # -------------------
     # Load VAE + scaler meta (MUST match VAE training)
     # -------------------
-    vae_ckpt = "checkpoints/vae/20260222-181909/vae_last.pt"
+    vae_ckpt = "checkpoints/vae/20260227-141008/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
 
@@ -281,12 +664,11 @@ def main():
     base_ds = LDMDataset(
         raw_flux=raw_flux,
         raw_T=None,
-        # raw_T=raw_T,
-        params_list=params_list, 
-        scaler=scaler, 
-        T=T, 
-        H=H, 
-        W=W
+        params_list=params_list,
+        scaler=scaler,
+        T=T,
+        H=H,
+        W=W,
     )
 
     train_ds, train_dl = make_subset_loader(
@@ -296,6 +678,31 @@ def main():
         shuffle=True,
         drop_last=True,
     )
+
+    # -------------------
+    # Latent normalization stats (computed inside this script)
+    # -------------------
+    latent_mean, latent_std, latent_mean_c, latent_std_c, batches_used, latent_shape = estimate_latent_norm_stats(
+        dl=train_dl,
+        vae=vae,
+        device=device,
+        n_batches=LAT_NORM_BATCHES,
+        logvar_clamp=LOGVAR_CLAMP,
+        use_posterior=USE_POSTERIOR_LATENTS,
+        seed=LAT_NORM_SEED,
+    )
+
+    print(
+        f"[latent norm] batches_used={batches_used} latent_shape={latent_shape} "
+        f"global mean={latent_mean:+.3e} std={latent_std:.6f} "
+        f"per-ch std: min={latent_std_c.min():.6f} p50={float(np.median(latent_std_c)):.6f} max={latent_std_c.max():.6f}"
+    )
+
+    latent_std = max(latent_std, 1e-6)
+
+    latent_mean_c_t = torch.from_numpy(latent_mean_c).to(device)
+    latent_std_c_t = torch.from_numpy(latent_std_c).to(device).clamp_min(1e-6)
+
     val_ds, val_dl = make_subset_loader(
         base_ds, idx_val,
         batch_size=batch_size,
@@ -327,50 +734,66 @@ def main():
         sig_embed=sig_embed,
         channels=[64, 128, 128, 128],
         attn_resolutions=[16, 8],
-        num_res_blocks=1,
+        num_res_blocks=2,
         dropout=0.1,
-        cond_map_channels=3,
+        cond_map_channels=8,
     ).to(device)
 
-    schedule = ScheduleLogLinear(N=1000, sigma_min=0.02, sigma_max=10.0)
+    SIGMA_MIN = 0.02
+    SIGMA_MAX = 10.0
+    X0_AUX_WEIGHT = 5.0
+    HIGH_SIGMA_WEIGHT = 2.0
+    HIGH_SIGMA_WEIGHT_POW = 1.0
+    P_FORCE_SIGMA_MAX = 0.03
+    COND_DROP_PROB = 0.0
+    schedule = ScheduleLogLinear(N=1000, sigma_min=SIGMA_MIN, sigma_max=SIGMA_MAX)
 
     # -------------------
-    # Preprocess: encode x0 -> mu latents (on the fly)
+    # Preprocess: encode x0 -> latent z (on the fly) + normalize
     # -------------------
     def preprocess_batch(batch, device_):
-        # batch from collate_fn_ldm_T in physics-off mode: (x0, cond)
         x0_flux_trans, cond = batch
 
         x0_flux_trans = x0_flux_trans.to(device_, non_blocking=True)
         cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
-        # T_gt = T_gt.to(device_, non_blocking=True)
 
         with torch.no_grad():
             mu, logvar = vae.encoder(x0_flux_trans)
+            mu = mu.float()
+            logvar = logvar.float()
 
             if LOGVAR_CLAMP is not None:
-                logvar = logvar.clamp(LOGVAR_CLAMP[0], LOGVAR_CLAMP[1])
+                logvar = logvar.clamp(float(LOGVAR_CLAMP[0]), float(LOGVAR_CLAMP[1]))
 
             if USE_POSTERIOR_LATENTS:
                 std = torch.exp(0.5 * logvar)
                 eps = torch.randn_like(std)
-                z = mu + eps * std
+                z_raw = mu + eps * std
             else:
-                z = mu
+                z_raw = mu
 
-            # stats unchanged...
-            LATENT_STATS["mu_mean"] = float(mu.mean().detach().cpu())
-            LATENT_STATS["mu_std"]  = float(mu.std().detach().cpu())
-            LATENT_STATS["mu_maxabs"] = float(mu.abs().max().detach().cpu())
-            LATENT_STATS["logvar_mean"] = float(logvar.mean().detach().cpu())
-            LATENT_STATS["logvar_std"]  = float(logvar.std().detach().cpu())
-            LATENT_STATS["std_mean"]    = float(torch.exp(0.5 * logvar).mean().detach().cpu())
-            LATENT_STATS["z_mean"] = float(z.mean().detach().cpu())
-            LATENT_STATS["z_std"]  = float(z.std().detach().cpu())
-            LATENT_STATS["z_maxabs"] = float(z.abs().max().detach().cpu())
+        # Normalize for diffusion
+        if USE_PER_CHANNEL_NORM:
+            view = (1, -1) + (1,) * (z_raw.ndim - 2)  # -> (1,C,1,1,1) for your case
+            z = (z_raw - latent_mean_c_t.view(view)) / latent_std_c_t.view(view)
+        else:
+            z = (z_raw - latent_mean) / latent_std
 
-        # Attach for physics only (disabled for now)
-        # cond["T_gt"] = T_gt
+        # Logging: mu/logvar, and raw vs normalized z
+        LATENT_STATS["mu_mean"] = float(mu.mean().detach().cpu())
+        LATENT_STATS["mu_std"] = float(mu.std().detach().cpu())
+        LATENT_STATS["mu_maxabs"] = float(mu.abs().max().detach().cpu())
+
+        LATENT_STATS["logvar_mean"] = float(logvar.mean().detach().cpu())
+        LATENT_STATS["logvar_std"] = float(logvar.std().detach().cpu())
+        LATENT_STATS["std_mean"] = float(torch.exp(0.5 * logvar).mean().detach().cpu())
+
+        LATENT_STATS["z_mean_raw"] = float(z_raw.mean().detach().cpu())
+        LATENT_STATS["z_std_raw"] = float(z_raw.std().detach().cpu())
+        LATENT_STATS["z_mean_n"] = float(z.mean().detach().cpu())
+        LATENT_STATS["z_std_n"] = float(z.std().detach().cpu())
+        LATENT_STATS["z_maxabs_n"] = float(z.abs().max().detach().cpu())
+
         return z, cond
 
     # -------------------
@@ -380,28 +803,9 @@ def main():
     epochs = 150
 
     dt_saved = float(params_list[0].get("dt_saved", 1.0))
-    # optional safety check (fast):
-    # assert all(abs(float(p.get("dt_saved", dt_saved)) - dt_saved) < 1e-12 for p in params_list)
     print("[INFO] dt_saved =", dt_saved)
-    
-    #physics_fn = hc_physics_loss(
-    #    decoder=vae.decoder,
-    #    flux_scale=flux_scale,
-    #    flux_transform_mode=flux_transform_mode,
-    #    flux_scaler_eps=flux_scaler_eps,
-    #    dx=1.0,
-    #    dt_saved=dt_saved,     # <-- constant from params_list[0]
-    #    w_bc=1.0,
-    #    w_pde=0.1,
-    #    w_fourier=0.1,
-    #    w_smooth=0.0,
-    #    band=1,
-    #    latent_clip=3.0,
-    #    latent_soft_clip=True,
-    #    decode_fp32=True,
-    #)
-    physics_fn = None
 
+    physics_fn = None
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.0)
     physics_name = "none"
 
@@ -421,27 +825,16 @@ def main():
             f"batch_size={batch_size}, num_workers={num_workers}, "
             f"flux_scale={flux_scale:.6e}, transform_mode={flux_transform_mode}, eps={flux_scaler_eps:.1e}, "
             f"physics_loss={physics_name}, w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, "
-            f"epochs={epochs}"
+            f"epochs={epochs}, "
+            f"latent_target={'posterior' if USE_POSTERIOR_LATENTS else 'mu'}, "
+            f"latent_norm={'per_channel' if USE_PER_CHANNEL_NORM else 'global'} "
+            f"(batches={batches_used})"
         ),
     )
-
-    # Physics ramp (optional, keep as you had)
-    #loss_cfg.w_physics = 0.0
-    #MAX_W = 0.4
-    #WARMUP = 50
-    #RAMP = 50
-#
-    #def phys_w(epoch: int) -> float:
-    #    if epoch < WARMUP:
-    #        return 0.0
-    #    if epoch < WARMUP + RAMP:
-    #        return MAX_W * (epoch - WARMUP + 1) / RAMP
-    #    return MAX_W
 
     steps_per_epoch = len(train_dl)
     batch_seen = 0
 
-    #loss_cfg.w_physics = phys_w(0)
     loss_cfg.w_physics = 0.0
     writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
 
@@ -458,6 +851,13 @@ def main():
         accelerator=accelerator,
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
+        x0_aux_weight=X0_AUX_WEIGHT,
+        high_sigma_weight=HIGH_SIGMA_WEIGHT,
+        high_sigma_weight_pow=HIGH_SIGMA_WEIGHT_POW,
+        p_force_sigma_max=P_FORCE_SIGMA_MAX,
+        cond_drop_prob=COND_DROP_PROB,
+        sigma_min=SIGMA_MIN,
+        sigma_max=SIGMA_MAX,
     )
 
     try:
@@ -467,16 +867,18 @@ def main():
             writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
 
             writer.add_scalar("latent/mu_mean", LATENT_STATS.get("mu_mean", 0.0), st.global_step)
-            writer.add_scalar("latent/mu_std",  LATENT_STATS.get("mu_std", 0.0),  st.global_step)
+            writer.add_scalar("latent/mu_std", LATENT_STATS.get("mu_std", 0.0), st.global_step)
             writer.add_scalar("latent/mu_maxabs", LATENT_STATS.get("mu_maxabs", 0.0), st.global_step)
 
             writer.add_scalar("latent/logvar_mean", LATENT_STATS.get("logvar_mean", 0.0), st.global_step)
-            writer.add_scalar("latent/logvar_std",  LATENT_STATS.get("logvar_std", 0.0),  st.global_step)
-            writer.add_scalar("latent/std_mean",    LATENT_STATS.get("std_mean", 0.0),    st.global_step)
+            writer.add_scalar("latent/logvar_std", LATENT_STATS.get("logvar_std", 0.0), st.global_step)
+            writer.add_scalar("latent/std_mean", LATENT_STATS.get("std_mean", 0.0), st.global_step)
 
-            writer.add_scalar("latent/z_mean", LATENT_STATS.get("z_mean", 0.0), st.global_step)
-            writer.add_scalar("latent/z_std",  LATENT_STATS.get("z_std", 0.0),  st.global_step)
-            writer.add_scalar("latent/z_maxabs", LATENT_STATS.get("z_maxabs", 0.0), st.global_step)
+            writer.add_scalar("latent/z_mean_raw", LATENT_STATS.get("z_mean_raw", 0.0), st.global_step)
+            writer.add_scalar("latent/z_std_raw", LATENT_STATS.get("z_std_raw", 0.0), st.global_step)
+            writer.add_scalar("latent/z_mean_n", LATENT_STATS.get("z_mean_n", 0.0), st.global_step)
+            writer.add_scalar("latent/z_std_n", LATENT_STATS.get("z_std_n", 0.0), st.global_step)
+            writer.add_scalar("latent/z_maxabs_n", LATENT_STATS.get("z_maxabs_n", 0.0), st.global_step)
 
             # ---- Conditioning sensitivity probe ----
             if (
@@ -484,34 +886,51 @@ def main():
                 and isinstance(st.cond, dict)
                 and (st.global_step % COND_PROBE_EVERY == 0)
             ):
-                metrics = compute_cond_sensitivity_metrics(
+                metrics = compute_cond_sensitivity_metrics_sigma_binned(
                     model=model,
-                    x0=st.x0,
+                    xt=st.xt,
                     sigma=st.sigma,
                     cond=st.cond,
                     eval_batch_cap=COND_PROBE_BATCH_CAP,
+                    sigma_min=SIGMA_MIN,
+                    sigma_max=SIGMA_MAX,
                 )
-                writer.add_scalar("cond_probe/mse_shuffled", metrics["mse_shuf"], st.global_step)
-                writer.add_scalar("cond_probe/mse_zero", metrics["mse_zero"], st.global_step)
-                writer.add_scalar("cond_probe/rel_shuffled", metrics["rel_shuf"], st.global_step)
-                writer.add_scalar("cond_probe/rel_zero", metrics["rel_zero"], st.global_step)
-                writer.add_scalar("cond_probe/base_rms", metrics["base_rms"], st.global_step)
 
+                # log sigma batch stats
+                sb = metrics["sigma_batch"]
+                writer.add_scalar("cond_probe/sigma_min_batch", sb["min"], st.global_step)
+                writer.add_scalar("cond_probe/sigma_p50_batch", sb["p50"], st.global_step)
+                writer.add_scalar("cond_probe/sigma_max_batch", sb["max"], st.global_step)
+
+                # per-bin logs + prints
                 print(
                     f"[COND PROBE step={st.global_step}] "
-                    f"eval_b={int(metrics['eval_b'])} "
-                    f"mse_shuf={metrics['mse_shuf']:.3e} "
-                    f"mse_zero={metrics['mse_zero']:.3e} "
-                    f"rel_shuf={metrics['rel_shuf']:.3e} "
-                    f"rel_zero={metrics['rel_zero']:.3e}"
+                    f"sigma(min/p50/max)={sb['min']:.3e}/{sb['p50']:.3e}/{sb['max']:.3e}"
                 )
 
+                for bin_name, m in metrics["bins"].items():
+                    # tensorboard
+                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_all_shuf",  m["eps_rel_all_shuf"],  st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_all_zero",  m["eps_rel_all_zero"],  st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/x0_rel_all_shuf",   m["x0_rel_all_shuf"],   st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/x0_rel_all_zero",   m["x0_rel_all_zero"],   st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_maps_shuf", m["eps_rel_maps_shuf"], st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_maps_zero", m["eps_rel_maps_zero"], st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_vec_shuf",  m["eps_rel_vec_shuf"],  st.global_step)
+                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_vec_zero",  m["eps_rel_vec_zero"],  st.global_step)
+
+                    # print EXACTLY your labels
+                    print(
+                        f"  [{bin_name}] eval_b={int(m['eval_b'])} "
+                        f"sigma(mean|min|max)={m['sigma_mean']:.3e}|{m['sigma_min']:.3e}|{m['sigma_max']:.3e} | "
+                        f"eps rel(all): shuf={m['eps_rel_all_shuf']:.3e} zero={m['eps_rel_all_zero']:.3e} | "
+                        f"x0  rel(all): shuf={m['x0_rel_all_shuf']:.3e} zero={m['x0_rel_all_zero']:.3e} | "
+                        f"eps rel(maps): shuf={m['eps_rel_maps_shuf']:.3e} zero={m['eps_rel_maps_zero']:.3e} | "
+                        f"eps rel(vec): shuf={m['eps_rel_vec_shuf']:.3e} zero={m['eps_rel_vec_zero']:.3e}"
+                    )
 
             batch_seen += 1
             if (batch_seen % steps_per_epoch) == 0:
-                #next_epoch = batch_seen // steps_per_epoch
-                #loss_cfg.w_physics = phys_w(next_epoch)
-                # next_epoch = batch_seen // steps_per_epoch
                 loss_cfg.w_physics = 0.0
                 writer.add_scalar("train/w_physics", loss_cfg.w_physics, st.global_step)
 
@@ -519,7 +938,7 @@ def main():
         writer.close()
 
     # -------------------
-    # Save DM checkpoint (include scaler + split!)
+    # Save DM checkpoint (include scaler + split + latent norm!)
     # -------------------
     os.makedirs("checkpoints", exist_ok=True)
     ckpt_out = f"checkpoints/unet3d_latent_lat64_phys={physics_name}_{run_id}.pt"
@@ -528,7 +947,7 @@ def main():
         {
             "state_dict": model.state_dict(),
             "vae_ckpt": vae_ckpt,
-            "flux_scaler": scaler_meta,   # everything needed to recreate FluxScaler later
+            "flux_scaler": scaler_meta,
             "split": {
                 "path": split_path,
                 "seed": SPLIT_SEED,
@@ -539,14 +958,21 @@ def main():
             "H": int(H),
             "W": int(W),
             "T": int(T),
-            "schedule": {"type": "loglinear", "N": 1000, "sigma_min": 0.02, "sigma_max": 10.0},
+            "schedule": {"type": "loglinear", "N": 1000, "sigma_min": float(SIGMA_MIN), "sigma_max": float(SIGMA_MAX)},
             "latent_target": "posterior_sample" if USE_POSTERIOR_LATENTS else "mu_only",
-            "logvar_clamp": LOGVAR_CLAMP,
+            "latent_norm": {
+                "mode": "per_channel" if USE_PER_CHANNEL_NORM else "global",
+                "batches_used": int(batches_used),
+                "latent_shape": tuple(latent_shape) if latent_shape is not None else None,
+                "target": "posterior_sample" if USE_POSTERIOR_LATENTS else "mu_only",
+                "global": {"mean": float(latent_mean), "std": float(latent_std)},
+                "per_channel": {"mean_c": latent_mean_c.astype(np.float32), "std_c": latent_std_c.astype(np.float32)},
+            },
         },
         ckpt_out,
     )
     print("Saved:", ckpt_out)
-    print(f"[Note] val_dl and test_dl are ready for evaluation scripts.")
+    print("[Note] val_dl and test_dl are ready for evaluation scripts.")
 
 
 if __name__ == "__main__":
