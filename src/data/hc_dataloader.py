@@ -253,7 +253,7 @@ def load_or_generate_heat_flux(
     seed: int = 0,
     generation_chunk_size: int = 32,
 ):
-    data_dir = os.path.join(data_root, f"vae_cache_test_new_cond_blob_rand_pos_{H}x{W}_T{T}_B{B}")
+    data_dir = os.path.join(data_root, f"vae_cache_test_new_cond_blob_size_{H}x{W}_T{T}_B{B}")
     flux_path = os.path.join(data_dir, "raw_flux.npy")
     T_path = os.path.join(data_dir, "raw_T.npy")
     params_path = os.path.join(data_dir, "params_list.pkl")

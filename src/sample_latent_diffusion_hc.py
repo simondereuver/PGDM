@@ -14,7 +14,7 @@ from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.embeddings import SigmaEmbedderSinCos
-
+from src.diffusion.edm_precond import EDMPrecond
 
 # -------------------------
 # Helpers: checkpoint stuff
@@ -58,18 +58,14 @@ def _ensure_map_nchw(x: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Unexpected map shape for cond tensor: {tuple(x.shape)}")
 
 
-def fix_cond_shapes(cond: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """
-    Your UNet expects k/blob as NCHW before downsampling with F.interpolate(mode='area').
-    """
-    out = dict(cond)
-    if "k" in out:
-        out["k"] = _ensure_map_nchw(out["k"])
-    if "blob" in out:
-        out["blob"] = _ensure_map_nchw(out["blob"])
-    # spower can stay (B,) or (B,1) depending on your model; keep as-is
-    return out
-
+def assert_cond_ok(cond: Dict[str, torch.Tensor], *, cond_map_channels: int, cond_vec_dim: int):
+    assert "maps" in cond and "vec" in cond, f"cond keys={list(cond.keys())}"
+    maps = cond["maps"]
+    vec  = cond["vec"]
+    assert maps.ndim == 4, maps.shape
+    assert vec.ndim == 2, vec.shape
+    assert maps.shape[1] == cond_map_channels, (maps.shape, cond_map_channels)
+    assert vec.shape[1] == cond_vec_dim, (vec.shape, cond_vec_dim)
 
 # -------------------------
 # Latent normalization I/O
@@ -143,15 +139,12 @@ def edm_heun_sampler(
     xt: torch.Tensor,
     cond: Optional[Dict[str, torch.Tensor]] = None,
     cfg_scale: float = 1.0,
-    s_churn: float = 0.0,
-    s_tmin: float = 0.0,
-    s_tmax: float = float("inf"),
+    s_churn: float = 2.0,
+    s_tmin: float = 5.0,
+    s_tmax: float = 10.0,
     s_noise: float = 1.0,
     debug: bool = False,
 ):
-    """
-    Sigma-space EDM Heun for parameterization: xt = x0 + sigma * eps, model predicts eps.
-    """
     device = xt.device
     B = xt.shape[0]
 
@@ -159,7 +152,6 @@ def edm_heun_sampler(
         sigma = sigmas[i].to(device)
         sigma_next = sigmas[i + 1].to(device)
 
-        # churn
         gamma = 0.0
         if s_churn > 0.0 and (s_tmin <= float(sigma) <= s_tmax):
             gamma = min(s_churn / (len(sigmas) - 1), np.sqrt(2) - 1.0)
@@ -170,11 +162,7 @@ def edm_heun_sampler(
             eps = torch.randn_like(xt) * s_noise
             xt = xt + (sigma_hat**2 - sigma**2).sqrt() * eps
 
-        # broadcast sigma to xt shape
-        sigma_in = sigma_hat.expand(B)
-        while sigma_in.ndim < xt.ndim:
-            sigma_in = sigma_in.unsqueeze(-1)
-
+        sigma_in = sigma_hat.expand(B)               # (B,)
         eps_hat = predict_eps_cfg(model, xt, sigma_in, cond, cfg_scale)
 
         dt = sigma_next - sigma_hat
@@ -183,10 +171,7 @@ def edm_heun_sampler(
         if float(sigma_next) == 0.0:
             xt = x_euler
         else:
-            sigma_next_in = sigma_next.expand(B)
-            while sigma_next_in.ndim < xt.ndim:
-                sigma_next_in = sigma_next_in.unsqueeze(-1)
-
+            sigma_next_in = sigma_next.expand(B)     # (B,)
             eps_hat_2 = predict_eps_cfg(model, x_euler, sigma_next_in, cond, cfg_scale)
             xt = xt + dt * 0.5 * (eps_hat + eps_hat_2)
 
@@ -277,10 +262,11 @@ def main():
 
     # ---- build UNet (MUST match training config) ----
     H_lat = args.H // 4
+    W_lat = args.T // 4
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
 
-    model = Unet(
+    unet = Unet(
         in_dim=H_lat,
         in_ch=64,
         out_ch=64,
@@ -294,12 +280,12 @@ def main():
         cond_map_channels=8,
     ).to(device)
 
-    # load weights (strict=False makes this robust to minor class changes)
-    missing, unexpected = model.load_state_dict(dm["state_dict"], strict=False)
-    if missing or unexpected:
-        print("[load_state_dict] missing:", missing)
-        print("[load_state_dict] unexpected:", unexpected)
+    # IMPORTANT: DM checkpoint saved unet.state_dict(), so load into unet (NOT into EDMPrecond)
+    missing, unexpected = unet.load_state_dict(dm["state_dict"], strict=True)
+    print("[load_state_dict] unet loaded OK")
 
+    # wrap AFTER loading
+    model = EDMPrecond(net=unet, input_dims=(64, args.T, H_lat, W_lat)).to(device)
     model.eval()
 
     # ---- latent norm fns (must match training) ----
@@ -321,7 +307,7 @@ def main():
         x0_flux_trans, cond = next(iter(dl))
         x0_flux_trans = x0_flux_trans.to(device)
         cond = {k: v.to(device) for k, v in cond.items()}
-        cond = fix_cond_shapes(cond)
+        assert_cond_ok(cond, cond_map_channels=8, cond_vec_dim=8)
         return x0_flux_trans, cond
 
     for j, idx in enumerate(pick):
@@ -362,7 +348,7 @@ def main():
             real_index=int(idx),
             dt_saved=float(dt_saved),
             mode="gen",
-            sigma_max=float(2.0),
+            sigma_max=float(sigma_max),
             cfg=float(args.cfg),
             steps=int(args.steps),
             rho=float(args.rho),

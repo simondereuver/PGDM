@@ -15,6 +15,7 @@ from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 # from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
+from src.diffusion.edm_precond import EDMPrecond
 
 import torch
 
@@ -29,6 +30,98 @@ def _broadcast_sigma(sigma: torch.Tensor, xt: torch.Tensor) -> torch.Tensor:
     while sigma.ndim < xt.ndim:
         sigma = sigma[:, None]
     return sigma
+
+@torch.no_grad()
+def compute_collapse_metrics_sigma_binned(
+    *,
+    model: torch.nn.Module,
+    xt: torch.Tensor,          # (B,C,T,H,W)
+    sigma: torch.Tensor,       # (B,) or broadcasted
+    cond: dict[str, torch.Tensor],
+    eval_batch_cap: int = 32,
+    sigma_min: float = 0.02,
+    sigma_max: float = 10.0,
+) -> dict:
+    """
+    Per sigma-bin collapse metrics:
+      - x0_hat std
+      - mean(|x0_hat|)
+      - shortcut error: ||eps_hat - xt/sigma|| / ||eps_hat||
+    """
+    was_training = model.training
+    model.eval()
+
+    B = xt.shape[0]
+    # sigma may be broadcasted like (B,1,1,1,1); collapse to (B,)
+    s = sigma.view(B, -1)[:, 0].detach()
+
+    # log-space thirds
+    lo = float(torch.log(torch.tensor(sigma_min)))
+    hi = float(torch.log(torch.tensor(sigma_max)))
+    t1 = lo + (hi - lo) / 3.0
+    t2 = lo + 2.0 * (hi - lo) / 3.0
+
+    log_s = torch.log(s.clamp_min(1e-12))
+    bins = {
+        "low":  torch.nonzero(log_s <= t1, as_tuple=False).view(-1),
+        "mid":  torch.nonzero((log_s > t1) & (log_s <= t2), as_tuple=False).view(-1),
+        "high": torch.nonzero(log_s > t2, as_tuple=False).view(-1),
+    }
+
+    def slice_cond(c: dict[str, torch.Tensor], idx: torch.Tensor) -> dict[str, torch.Tensor]:
+        out = {}
+        for k, v in c.items():
+            if torch.is_tensor(v) and v.shape[0] == B:
+                out[k] = v[idx]
+            else:
+                out[k] = v
+        return out
+
+    def broadcast_sigma(sb: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        # sb is (b,), return (b,1,1,1,1)
+        while sb.ndim < x.ndim:
+            sb = sb[:, None]
+        return sb
+
+    out = {"bins": {}}
+
+    for name, idx in bins.items():
+        if idx.numel() == 0:
+            continue
+        use_n = min(int(eval_batch_cap), int(idx.numel()))
+        idx = idx[:use_n]
+
+        x = xt[idx]
+        sb = s[idx]
+        c = slice_cond(cond, idx)
+
+        eps_hat = model.predict_eps(x, sb, cond=c)
+
+        sb_b = broadcast_sigma(sb, x)
+        x0_hat = x - sb_b * eps_hat
+
+        x0_std = float(x0_hat.std().detach().cpu())
+        x0_absmean = float(x0_hat.abs().mean().detach().cpu())
+
+        # shortcut check: eps_hat ~ xt/sigma
+        eps_short = x / sb_b.clamp_min(1e-12)
+        num = (eps_hat - eps_short).pow(2).mean().sqrt()
+        den = eps_hat.pow(2).mean().sqrt().clamp_min(1e-12)
+        shortcut_rel = float((num / den).detach().cpu())
+
+        out["bins"][name] = {
+            "eval_b": use_n,
+            "sigma_mean": float(sb.mean().cpu()),
+            "sigma_min": float(sb.min().cpu()),
+            "sigma_max": float(sb.max().cpu()),
+            "x0_std": x0_std,
+            "x0_absmean": x0_absmean,
+            "eps_shortcut_rel": shortcut_rel,
+        }
+
+    if was_training:
+        model.train()
+    return out
 
 @torch.no_grad()
 def compute_cond_sensitivity_metrics_sigma_binned(
@@ -54,7 +147,7 @@ def compute_cond_sensitivity_metrics_sigma_binned(
     model.eval()
 
     B = xt.shape[0]
-    sigma = sigma.view(B).detach()
+    sigma = sigma.view(B, -1)[:, 0].detach()
 
     # ---- sigma stats ----
     sig_min = float(sigma.min().detach().cpu())
@@ -722,10 +815,11 @@ def main():
     # UNet on latents
     # -------------------
     H_lat = H // 4  # VAE downsamples twice: 128 -> 64 -> 32
+    W_lat = W // 4
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
 
-    model = Unet(
+    unet = Unet(
         in_dim=H_lat,
         in_ch=64,
         out_ch=64,
@@ -739,12 +833,17 @@ def main():
         cond_map_channels=8,
     ).to(device)
 
+    model = EDMPrecond(
+        net=unet,
+        input_dims=(64, T, H_lat, W_lat),  # match your latent shape: (C,T,H,W)
+    ).to(device)
+
     SIGMA_MIN = 0.02
     SIGMA_MAX = 10.0
-    X0_AUX_WEIGHT = 5.0
-    HIGH_SIGMA_WEIGHT = 2.0
+    X0_AUX_WEIGHT = 0.5
+    HIGH_SIGMA_WEIGHT = 0.0
     HIGH_SIGMA_WEIGHT_POW = 1.0
-    P_FORCE_SIGMA_MAX = 0.03
+    P_FORCE_SIGMA_MAX = 0.0
     COND_DROP_PROB = 0.0
     schedule = ScheduleLogLinear(N=1000, sigma_min=SIGMA_MIN, sigma_max=SIGMA_MAX)
 
@@ -895,7 +994,26 @@ def main():
                     sigma_min=SIGMA_MIN,
                     sigma_max=SIGMA_MAX,
                 )
+                collapse = compute_collapse_metrics_sigma_binned(
+                    model=model,
+                    xt=st.xt,
+                    sigma=st.sigma,
+                    cond=st.cond,
+                    eval_batch_cap=COND_PROBE_BATCH_CAP,
+                    sigma_min=SIGMA_MIN,
+                    sigma_max=SIGMA_MAX,
+                )
 
+                for bin_name, m in collapse["bins"].items():
+                    writer.add_scalar(f"collapse/{bin_name}/x0_std", m["x0_std"], st.global_step)
+                    writer.add_scalar(f"collapse/{bin_name}/x0_absmean", m["x0_absmean"], st.global_step)
+                    writer.add_scalar(f"collapse/{bin_name}/eps_shortcut_rel", m["eps_shortcut_rel"], st.global_step)
+
+                    print(
+                        f"  [COLLAPSE {bin_name}] "
+                        f"x0_std={m['x0_std']:.3e} mean|x0|={m['x0_absmean']:.3e} "
+                        f"eps_shortcut_rel={m['eps_shortcut_rel']:.3e}"
+                    )
                 # log sigma batch stats
                 sb = metrics["sigma_batch"]
                 writer.add_scalar("cond_probe/sigma_min_batch", sb["min"], st.global_step)
@@ -945,7 +1063,7 @@ def main():
 
     torch.save(
         {
-            "state_dict": model.state_dict(),
+            "state_dict": unet.state_dict(),
             "vae_ckpt": vae_ckpt,
             "flux_scaler": scaler_meta,
             "split": {
