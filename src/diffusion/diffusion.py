@@ -1,11 +1,9 @@
 import math
-from itertools import pairwise
 
 import torch
 import numpy as np
 from accelerate import Accelerator
 from torch import nn
-from torch.utils.data import DataLoader
 from tqdm import tqdm
 from types import SimpleNamespace
 from typing import Optional, Callable, Any
@@ -82,6 +80,7 @@ def generate_train_sample(batch, schedule: Schedule):
 # Model methods
 def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
+                  debug_shapes: bool = False,
                   ):
     """
     Training loop generator for diffusion models.
@@ -96,6 +95,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
 
     global_step = 0
+    printed_debug_shapes = False
     for _ in (pbar := tqdm(range(epochs), desc="Training DM model")):
         for batch in loader:
             if preprocess_batch is not None:
@@ -106,39 +106,10 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 optimizer.zero_grad(set_to_none=True)
                 x0, sigma, eps, cond = generate_train_sample(batch, schedule)
 
-                # ---- Ensure UNet conditioning never sees T_gt ----
-                phys_fn_eff = physics_loss_fn  # what we will pass into model.get_loss
-
-                if phys_fn_eff is not None and isinstance(cond, dict) and ("T_gt" in cond):
-                    # Keep T_gt for physics only
-                    T_gt = cond["T_gt"]
-
-                    # Strip T_gt from the conditioning passed to the UNet/model
-                    cond_model = {k: v for k, v in cond.items() if k != "T_gt"}
-
-                    # Capture the original physics function ONCE (prevents recursion)
-                    base_phys_fn = phys_fn_eff
-
-                    def phys_wrapped(x0_hat_latent: torch.Tensor, cond_in: dict):
-                        # cond_in is what model.get_loss passes to physics (usually the same dict you give it)
-                        if cond_in is None:
-                            cond_phys = {"T_gt": T_gt}
-                        elif isinstance(cond_in, dict):
-                            cond_phys = dict(cond_in)
-                            cond_phys["T_gt"] = T_gt
-                        else:
-                            # If cond_in isn't a dict for some reason, just call the base fn
-                            return base_phys_fn(x0_hat_latent, cond_in)
-
-                        return base_phys_fn(x0_hat_latent, cond_phys)
-
-                    cond = cond_model
-                    phys_fn_eff = phys_wrapped
-
                 # broadcast sigma to x shape
                 B = x0.shape[0]
-                sigma_flat = sigma.view(B, -1)[:, 0]  # (B,)
-                sigma_b = sigma_flat
+                sigma_vec = sigma.view(B, -1)[:, 0]  # (B,)
+                sigma_b = sigma_vec
                 while sigma_b.ndim < x0.ndim:
                     sigma_b = sigma_b.unsqueeze(-1)
 
@@ -146,20 +117,26 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 xt = x0 + sigma_b * eps
 
                 with accelerator.autocast():
-                    eps_hat = model.predict_eps(xt, sigma_b, cond=cond)
+                    eps_hat = model.predict_eps(xt, sigma_vec, cond=cond)
+                assert eps_hat.shape == eps.shape, f"eps_hat {eps_hat.shape} != eps {eps.shape}"
+
+                if debug_shapes and not printed_debug_shapes:
+                    print(
+                        f"[training_loop shapes] x0={tuple(x0.shape)} sigma_vec={tuple(sigma_vec.shape)} "
+                        f"sigma_b={tuple(sigma_b.shape)} xt={tuple(xt.shape)} eps_hat={tuple(eps_hat.shape)}"
+                    )
+                    printed_debug_shapes = True
+
                 # per-sample noise loss
                 mse_eps = (eps_hat - eps).pow(2).flatten(1).mean(dim=1)  # (B,)
 
                 data_loss = mse_eps.mean()
 
-                # x0 auxiliary
                 x0_hat = xt - sigma_b * eps_hat
-                mse_x0 = (x0_hat - x0).pow(2).flatten(1).mean(dim=1)
-                x0_aux = mse_x0.mean()
 
                 # physics (if enabled)
-                if phys_fn_eff is not None:
-                    phys_loss = phys_fn_eff(x0_hat, cond)  # NOTE: if you normalize latents, wrap physics to unnormalize
+                if physics_loss_fn is not None:
+                    phys_loss = physics_loss_fn(x0_hat, cond)
                 else:
                     phys_loss = x0.new_zeros(())
 
@@ -178,48 +155,12 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 phys_loss=phys_loss,
                 x0=x0,
                 xt=xt,
-                sigma=sigma_b,   # not the pre-forced sigma
+                sigma=sigma_vec,
                 eps=eps,
                 cond=cond,
                 batch=batch,
                 global_step=global_step,
-                x0_aux=x0_aux,
             )
-
-# Sampling function
-# TODO: add intermediate steps (scarce datapoints, add intermediate outputs to enrich a sequence)
-@torch.no_grad()
-def samples(model      : nn.Module,
-            sigmas     : torch.FloatTensor,
-            gam        : float = 1.,
-            mu         : float = 0.,
-            batchsize  : int = 1,
-            xt         : Optional[torch.FloatTensor] = None,
-            accelerator: Optional[Accelerator] = None,
-            cond       : Optional[object] = None):
-    model.eval()
-    accelerator = accelerator or Accelerator()
-    xt = model.rand_input(batchsize).to(accelerator.device) * sigmas[0] if xt is None else xt
-    print(f"[samples] init: sigma0={float(sigmas[0]):.4f} xt mean={xt.mean().item():+.3e} std={xt.std().item():.3e}")
-    if cond is not None:
-        if isinstance(cond, dict):
-            assert all(v.shape[0] == xt.shape[0] for v in cond.values())
-            cond = {k: v.to(xt.device) for k, v in cond.items()}
-        else:
-            assert cond.shape[0] == xt.shape[0]
-            cond = cond.to(xt.device)
-    eps = None
-    for i, (sig, sig_prev) in enumerate(pairwise(sigmas)):
-        eps_prev = eps
-        eps = model.predict_eps(xt, sig.to(xt), cond=cond)
-        eps_av = eps * gam + eps_prev * (1-gam) if i > 0 else eps
-
-        sig_p = (sig_prev/sig**mu)**(1/(1-mu))
-        eta = (sig_prev**2 - sig_p**2).sqrt()
-        xt = xt - (sig - sig_p) * eps_av + eta * model.rand_input(xt.shape[0]).to(xt)
-        if i in (0, 1, 2, 5, 10, 20, len(sigmas)-3):
-            print(f"[samples] i={i:03d} sig={float(sig):.4f} -> {float(sig_prev):.4f} xt std={xt.std().item():.3e}")
-        yield xt
 
 @torch.no_grad()
 def samples_edm_heun(

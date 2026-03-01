@@ -115,8 +115,8 @@ def load_dm_state_dict(model: torch.nn.Module, unet: torch.nn.Module, state_dict
             2) wrapper checkpoints saved as model.state_dict() (keys prefixed with net.)
     """
     try:
-                unet.load_state_dict(state_dict, strict=True)
-                print("[load_state_dict] loaded raw UNet keys")
+        unet.load_state_dict(state_dict, strict=True)
+        print("[load_state_dict] loaded raw UNet keys")
         return
     except RuntimeError:
         pass
@@ -265,7 +265,7 @@ def main():
 
     # ---- build UNet (MUST match training config) ----
     H_lat = args.H // 4
-    W_lat = args.T // 4
+    W_lat = args.W // 4
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
 
