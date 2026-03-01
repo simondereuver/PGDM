@@ -1,103 +1,302 @@
+# src/equations/heat_conduction/params.py
 import numpy as np
-import copy
-from src.equations.heat_conduction.solver import generate_heat_conduction_data
-from src.equations.heat_conduction.animate import animate_batch_data
-import torch
-from torch.utils.data import Dataset, DataLoader
 
+from src.equations.heat_conduction.solver import (
+    generate_heat_conduction_data,
+    make_gaussian_blob,
+)
+from src.equations.heat_conduction.solver import make_uniform_disk_blob
 
-def sample_simulation_params(Nx, Ny, dx=1, seed=42, num_params = 10):
-    assert Nx > 0
-    assert Ny > 0
+# GLOBAL DATASET STABILITY RULES
+K_MIN_ALLOWED = 5.0
+K_MAX_ALLOWED = 50.0   # cap conductivity so dt can be global and stable
+DT_SAFETY = 0.8        # safety factor for dt scheme
+
+def compute_dt_global(dx: float, k_max_allowed: float = K_MAX_ALLOWED) -> float:
+    """
+    Global dt chosen for stability of explicit scheme using the worst-case conductivity.
+        dt = 0.8 * (dx^2 / (8 * k_max))
+    but now k_max is fixed to k_max_allowed for all samples.
+    """
+    return float(DT_SAFETY * (dx**2 / (8.0 * float(k_max_allowed))))
+
+def _make_patchy_k(
+    rng: np.random.Generator,
+    Ny: int,
+    Nx: int,
+    *,
+    base_k: float,
+    n_patches_y: int = 2,
+    n_patches_x: int = 2,
+    mult_range: tuple[float, float] = (0.4, 2.5),
+    jitter: bool = True,
+) -> np.ndarray:
+    """
+    Piecewise-constant patchy conductivity field.
+    Safe for solver because final k is clipped into [K_MIN_ALLOWED, K_MAX_ALLOWED].
+    """
+    k = np.ones((Ny, Nx), dtype=np.float32) * float(base_k)
+
+    # patch boundaries
+    # optionally jitter boundaries a bit so patches aren't always identical shapes
+    ys = np.linspace(0, Ny, n_patches_y + 1, dtype=int)
+    xs = np.linspace(0, Nx, n_patches_x + 1, dtype=int)
+
+    if jitter and n_patches_y > 1:
+        for i in range(1, n_patches_y):
+            ys[i] = int(np.clip(ys[i] + rng.integers(-Ny // 16, Ny // 16 + 1), 1, Ny - 1))
+        ys = np.sort(ys)
+    if jitter and n_patches_x > 1:
+        for i in range(1, n_patches_x):
+            xs[i] = int(np.clip(xs[i] + rng.integers(-Nx // 16, Nx // 16 + 1), 1, Nx - 1))
+        xs = np.sort(xs)
+
+    # apply per-patch multiplicative factors
+    for py in range(n_patches_y):
+        for px in range(n_patches_x):
+            y0, y1 = ys[py], ys[py + 1]
+            x0, x1 = xs[px], xs[px + 1]
+            mult = float(rng.uniform(*mult_range))
+            k[y0:y1, x0:x1] *= mult
+
+    return k.astype(np.float32)
+
+def generate_new_heat_data(
+    Nx,
+    Ny,
+    dx=1.0,
+    max_samples=1,
+    save_every: int = 4,
+    time_steps: int = 32,
+    return_params: bool = False,
+    return_flux: bool = False,
+    seed: int = 0,
+    # sampling ranges
+    source_power_range=(500.0, 1000.0), #renamed from init_heat_range
+    base_k_range=(K_MIN_ALLOWED, K_MAX_ALLOWED),
+    base_temp_range=(0.0, 50.0),
+    r_pix_range=(30, 50),
+    # k patches
+    k_patch_mode: str = "patches",              # "patches" or "uniform"
+    n_k_patches=(2, 2),                         # (py, px)
+    k_mult_range=(0.4, 2.5),
+):
+    """
+    Random sampling version:
+      - blob ALWAYS centered
+      - radius varies
+      - blob SUM-normalized -> source_power is total power per unit time
+      - conductivity can be patchy (piecewise constant) but always clipped for stability
+    """
+
+    dx = float(dx)
+    dt_global = compute_dt_global(dx, K_MAX_ALLOWED)
+    dt_saved_global = dt_global * int(save_every)
+
+    rng = np.random.default_rng(seed)
     params_list = []
-    for i in num_params:
+
+    cx = int(Nx // 2)
+    cy = int(Ny // 2)
+
+    for _ in range(int(max_samples)):
         params = {}
-        np.random.seed = seed+i
+        params["Nx"] = int(Nx)
+        params["Ny"] = int(Ny)
+        params["dx"] = float(dx)
 
-        params["init_heat"] = np.random.uniform(100, 3000)
-        params["source_continuous"] = np.random.rand() < 0.5
+        # --- Source power (total power per unit time) ---
+        params["source_power"] = float(rng.uniform(*source_power_range))
 
-        params["source_pos"] = (
-            np.random.randint(Nx // 4, 3 * Nx // 4),
-            np.random.randint(Ny // 4, 3 * Ny // 4)
-        )
+        # --- Constant source over full duration ---
+        params["source_time_mode"] = "constant"
+        params["source_continuous"] = True
 
-        base_k = np.random.uniform(5.0, 50.0)
-        k = np.ones((Nx, Ny)) * base_k
+        # --- Blob position + size ---
+        #params["source_pos_xy"] = (cx, cy)
 
-        if np.random.rand() < 0.7:
-            x0 = np.random.randint(10, Nx - 20)
-            y0 = np.random.randint(10, Ny - 20)
-            w = np.random.randint(5, 25)
-            h = np.random.randint(5, 25)
-            k[x0:x0+w, y0:y0+h] *= np.random.uniform(0.2, 3.0)
+        # --- Vary blob size ---
+        #r = float(rng.uniform(*r_pix_range))
+        #params["blob_radius_pix"] = r
 
+        # --- Blob geometry: uniform disk, centered ---
+        #blob_mask = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)  # (Ny,Nx) 0/1
+        #params["blob_mask"] = blob_mask  # for conditioning (geometry/position/size)
+
+        # --- Solver blob should be SUM-normalized (so source_power is total power) ---
+        #blob_norm = blob_mask / (float(blob_mask.sum()) + 1e-12)
+        #params["_source_blob"] = blob_norm.astype(np.float32)
+
+        # --- Blob position + size ---
+        # sample radius first
+        r = float(rng.uniform(*r_pix_range))
+        params["blob_radius_pix"] = r
+
+        # choose a random center that keeps disk inside bounds
+        margin = int(np.ceil(r)) + 1
+        if (Nx - 2 * margin) > 0 and (Ny - 2 * margin) > 0:
+            cx = int(rng.integers(margin, Nx - margin))
+            cy = int(rng.integers(margin, Ny - margin))
+        else:
+            # fallback (if radius too big)
+            cx = int(Nx // 2)
+            cy = int(Ny // 2)
+
+        params["source_pos_xy"] = (cx, cy)
+
+        # --- Blob geometry: uniform disk ---
+        blob_mask = make_uniform_disk_blob(Nx, Ny, cx, cy, r_pix=r).astype(np.float32)
+        params["blob_mask"] = blob_mask
+
+        # --- Solver blob should be SUM-normalized ---
+        blob_norm = blob_mask / (float(blob_mask.sum()) + 1e-12)
+        params["_source_blob"] = blob_norm.astype(np.float32)
+
+        # (optional but recommended) keep blob_norm explicitly for conditioning too
+        params["blob_norm"] = params["_source_blob"]
+
+        # --- Conductivity field ---
+        base_k = float(rng.uniform(*base_k_range))
+        if k_patch_mode == "uniform":
+            k = np.ones((Ny, Nx), dtype=np.float32) * base_k
+        elif k_patch_mode == "patches":
+            py, px = int(n_k_patches[0]), int(n_k_patches[1])
+            k = _make_patchy_k(
+                rng, Ny, Nx,
+                base_k=base_k,
+                n_patches_y=py,
+                n_patches_x=px,
+                mult_range=k_mult_range,
+                jitter=True,
+            )
+        else:
+            raise ValueError(f"Unknown k_patch_mode={k_patch_mode}")
+        #print(k)
+
+        k = np.clip(k, K_MIN_ALLOWED, K_MAX_ALLOWED).astype(np.float32)
         params["k"] = k
-        base_temp = np.random.randint(0, 50)
-        temp = np.ones((Nx, Ny)) * base_temp
 
-        params["temp"] = temp
+        # --- Initial temperature ---
+        base_temp = float(rng.uniform(*base_temp_range))
+        params["temp"] = (np.ones((Ny, Nx), dtype=np.float32) * base_temp).astype(np.float32)
 
-        k_max = k.max()
-        params["dt"] = 0.8 * (dx**2 / (8 * k_max))
+        # --- dt (global, stable for max k) ---
+        params["dt"] = float(dt_global)
+        params["save_every"] = int(save_every)
+        params["dt_saved"] = float(dt_saved_global)
+        params["seed"] = int(rng.integers(0, 2**31 - 1))
+
+        # Optional metadata for conditioning normalization
+        params["source_power_max"] = float(source_power_range[1])
+        params["r_pix_minmax"] = (float(r_pix_range[0]), float(r_pix_range[1]))
+
         params_list.append(params)
 
-    return params_list
+    if return_flux:
+        data, flux = generate_heat_conduction_data(
+            params_list,
+            time_steps=time_steps,
+            return_flux=True,
+            save_every=save_every,
+        )
+        if return_params:
+            return data, flux, params_list
+        return data, flux
 
-def generate_new_heat_data(Nx, Ny, dx=1, max_init_heat = 3000, max_base_k = 50, max_base_temp = 3000, max_samples = 50,time_steps=100):
-    init_heat_list = np.linspace(100, max_init_heat, 100)
-    max_base_k_list = np.linspace(5.0, max_base_k)
-    max_base_temp_list = np.linspace(0,max_base_temp, 10)
-    Nx_list = np.linspace(5, Nx - Nx % 5, 5)
-    Ny_list = np.linspace(5, Ny - Ny % 5, 5)
-    params_list = []
-    counter = 0
-    for init_heat in init_heat_list:
-        for base_k in max_base_k_list:
-            for base_temp in max_base_temp_list:
-                for nx in Nx_list:
-                    for ny in Ny_list:
-                        for i in range(2):
-                            params = {}
-                            params["Nx"] = Nx
-                            params["Ny"] = Ny
-                            params["dx"] = dx
-                            params["init_heat"] = init_heat
-                            params["source_continuous"] = False if i > 0 else True
+    data = generate_heat_conduction_data(
+        params_list,
+        time_steps=time_steps,
+        save_every=save_every,
+    )
+    if return_params:
+        return data, params_list
+    return data
 
-                            params["source_pos"] = ( nx,ny )
+import time
+import matplotlib.pyplot as plt
+import numpy as np
 
-                            k = np.ones((Nx, Ny)) * base_k
+def animate_heat_data(
+    data,
+    params,
+    flux=None,
+    batch_index=0,
+    channel=0,
+    cmap="inferno",
+    vmin=None,
+    vmax=None,
+):
+    """
+    Real-time animation of heat solver output.
 
-                            if np.random.rand() < 0.7:
-                                x0 = np.random.randint(10, Nx - 20)
-                                y0 = np.random.randint(10, Ny - 20)
-                                w = np.random.randint(5, 25)
-                                h = np.random.randint(5, 25)
-                                k[x0:x0+w, y0:y0+h] *= np.random.uniform(0.2, 3.0)
+    data: (B, T, 3, Ny, Nx)
+    flux: optional (B, T, 2, Ny, Nx)
+    params: params_list[b]
+    channel:
+        0 = T
+        1 = T_dot
+        2 = T_ddot
+    """
 
-                            params["k"] = k
-                            temp = np.ones((Nx, Ny)) * base_temp
+    dt_saved = float(params["dt_saved"])
+    frames = data.shape[1]
 
-                            params["temp"] = temp
-                            assert type(k) == np.ndarray
-                            #k_max = k.max()
-                            params["dt"] = 0.8 * (dx**2 / (8 * max_base_k))
-                            params_list.append(params)
+    field = data[batch_index, :, channel]
 
-                            counter += 1
-                            if counter >= max_samples:
-                                break
-                        if counter >= max_samples:
-                            break
-                    if counter >= max_samples:
-                        break
-                if counter >= max_samples:
-                    break
-            if counter >= max_samples:
-                break
-        if counter >= max_samples:
-            break
+    if vmin is None:
+        vmin = np.min(field)
+    if vmax is None:
+        vmax = np.max(field)
 
-    return params_list
-#animate_batch_data(generate_new_heat_data(64,64))
+    plt.ion()
+    fig, ax = plt.subplots(figsize=(6, 6))
+    im = ax.imshow(field[0], cmap=cmap, vmin=vmin, vmax=vmax)
+    cb = plt.colorbar(im, ax=ax)
+    ax.set_title("t = 0")
+
+    if flux is not None:
+        skip = max(1, field.shape[-1] // 32)
+        y, x = np.mgrid[0:field.shape[-2]:skip,
+                        0:field.shape[-1]:skip]
+        qx = flux[batch_index, 0, 0, ::skip, ::skip]
+        qy = flux[batch_index, 0, 1, ::skip, ::skip]
+        quiv = ax.quiver(x, y, qx, qy, color="cyan", scale=50)
+
+    for t in range(frames):
+        start = time.time()
+
+        im.set_data(field[t])
+        ax.set_title(f"t = {t * dt_saved:.3f}")
+
+        if flux is not None:
+            qx = flux[batch_index, t, 0, ::skip, ::skip]
+            qy = flux[batch_index, t, 1, ::skip, ::skip]
+            quiv.set_UVC(qx, qy)
+
+        fig.canvas.draw()
+        fig.canvas.flush_events()
+
+        # real-time pacing
+        elapsed = time.time() - start
+        sleep = max(0.0, dt_saved - elapsed)
+        time.sleep(sleep)
+
+    plt.ioff()
+    plt.show()
+
+if __name__ == "__main__":
+    data, flux, params_list = generate_new_heat_data(
+        128, 128,
+        max_samples=1,
+        time_steps=32,
+        save_every=128,
+        return_flux=True,
+        return_params=True,
+    )
+
+    animate_heat_data(
+        data=data,
+        flux=flux,
+        params=params_list[0],
+        channel=0,   # temperature
+    )

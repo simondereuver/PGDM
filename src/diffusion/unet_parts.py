@@ -22,7 +22,7 @@ def Downsample3D(ch):
 #        nn.AvgPool3d(kernel_size=(1,2,2), stride=(1,2,2)),
 #        nn.Conv3d(ch, ch, kernel_size=(1,3,3), padding=(0,1,1)),
 #    )
-
+"""
 class ResnetBlock3D(nn.Module):
     #using SiLU activation here
     def __init__(self, *, in_ch, out_ch=None, conv_shortcut=False,
@@ -40,24 +40,26 @@ class ResnetBlock3D(nn.Module):
             #and dont pad temporally (time dimension should be preserved)
             torch.nn.Conv3d(in_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1)),
         )
-        #self.temb_proj = nn.Sequential(
-        #    nn.SiLU(),
-        #    torch.nn.Linear(temb_channels, out_ch),
-        #)
-
-        #FiLM conditioning
         self.temb_proj = nn.Sequential(
             nn.SiLU(),
-            nn.Linear(temb_channels, 2 * out_ch),
+            torch.nn.Linear(temb_channels, out_ch),
         )
-        self.temporal_layer = nn.Sequential(
-            Normalize3D(out_ch),
-            nn.SiLU(),
-            torch.nn.Dropout(dropout),
+
+        #FiLM conditioning
+        #self.temb_proj = nn.Sequential(
+        #    nn.SiLU(),
+        #    nn.Linear(temb_channels, 2 * out_ch),
+        #)
+
+        #self.temporal_layer = nn.Sequential(
+        #    Normalize3D(out_ch),
+        #    nn.SiLU(),
+        #    torch.nn.Dropout(dropout),
             #temporal conv, we have video tensor (B, C, T, H, W), so kernel is (3,1,1) to only look temporally
-            torch.nn.Conv3d(out_ch, out_ch, kernel_size=(3,1,1), stride=1, padding=(1,0,0)),
-        )
-        self.spatial_layer3 = nn.Sequential(
+        #    torch.nn.Conv3d(out_ch, out_ch, kernel_size=(3,1,1), stride=1, padding=(1,0,0)),
+        #)
+
+        self.spatial_layer2 = nn.Sequential(
             Normalize3D(out_ch),
             nn.SiLU(),
             torch.nn.Dropout(dropout),
@@ -71,21 +73,80 @@ class ResnetBlock3D(nn.Module):
     def forward(self, x, temb):
         h = x
         h = self.spatial_layer1(h)
-        #h = h + self.temb_proj(temb)[:, :, None, None, None] #(B, C, 1, 1, 1)
+        h = h + self.temb_proj(temb)[:, :, None, None, None] #(B, C, 1, 1, 1)
 
         #FiLM conditioning
-        film = self.temb_proj(temb)                       # (B, 2C)
-        scale, shift = film.chunk(2, dim=1)               # (B, C), (B, C)
-        scale = scale[:, :, None, None, None]
-        shift = shift[:, :, None, None, None]
-        h = h * (1.0 + scale) + shift
+        #film = self.temb_proj(temb)                       # (B, 2C)
+        #scale, shift = film.chunk(2, dim=1)               # (B, C), (B, C)
+        #scale = scale[:, :, None, None, None]
+        #shift = shift[:, :, None, None, None]
+        #h = h * (1.0 + scale) + shift
 
-        h = self.temporal_layer(h)
-        h = self.spatial_layer3(h)
+        #h = self.temporal_layer(h)
+        h = self.spatial_layer2(h)
         if self.in_ch != self.out_ch:
             x = self.shortcut(x)
         #no final activation here, dont know why, its done in ResNet paper
         return x + h
+"""
+
+class ResnetBlock3D(nn.Module):
+    def __init__(self, *, in_ch, out_ch=None, conv_shortcut=False,
+                 dropout, temb_channels=512):
+        super().__init__()
+        self.in_ch = in_ch
+        out_ch = in_ch if out_ch is None else out_ch
+        self.out_ch = out_ch
+        self.use_conv_shortcut = conv_shortcut
+
+        # layer 1
+        self.norm1 = Normalize3D(in_ch)
+        self.act1  = nn.SiLU()
+        self.conv1 = nn.Conv3d(in_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1))
+
+        # FiLM: produce (scale, shift)
+        self.temb_proj = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(temb_channels, 2 * out_ch),
+        )
+        # optional stability: start as identity (scale=0, shift=0)
+        nn.init.zeros_(self.temb_proj[-1].weight)
+        nn.init.zeros_(self.temb_proj[-1].bias)
+
+        # layer 2
+        self.norm2 = Normalize3D(out_ch)
+        self.act2  = nn.SiLU()
+        self.drop  = nn.Dropout(dropout)
+        self.conv2 = nn.Conv3d(out_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1))
+
+        if in_ch != out_ch:
+            self.shortcut = nn.Conv3d(in_ch, out_ch, kernel_size=1, stride=1, padding=0)
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x, temb):
+        h = self.conv1(self.act1(self.norm1(x)))
+
+        # scale-shift FiLM on norm2
+        film = self.temb_proj(temb).to(dtype=h.dtype)          # (B, 2*out_ch)
+        scale, shift = film.chunk(2, dim=1)                    # (B,out_ch), (B,out_ch)
+        scale = scale[:, :, None, None, None]
+        shift = shift[:, :, None, None, None]
+
+        h = self.norm2(h)
+        h = h * (1.0 + scale) + shift
+        h = self.conv2(self.drop(self.act2(h)))
+
+        return self.shortcut(x) + h
+        
+#Positional Embeddings
+class PositionalEncoding(nn.Module):
+    def __init__(self, C, H, W):
+        super().__init__()
+        self.pos = nn.Parameter(torch.zeros(1, C, 1, H, W))
+        nn.init.normal_(self.pos, std=0.02)
+    def forward(self, x):  # x: (B,C,T,H,W)
+        return x + self.pos
 
 class Attention(nn.Module):
     def __init__(self, dim, num_heads=8, qkv_bias=False):
@@ -111,52 +172,48 @@ class SpatialAttnBlock(nn.Module):
     Spatial self-attention per frame.
     Input/Output: (B, C, T, H, W)
     """
-    def __init__(self, ch, num_heads=4):
+    def __init__(self, ch, num_heads=4, H=None, W=None, pos_emb=None):
         super().__init__()
         self.norm = Normalize3D(ch)
+        self.pos_emb = pos_emb or (PositionalEncoding(ch, H, W) if H and W else None)
         self.attn = Attention(dim=ch, num_heads=num_heads)
-        self.proj_out = nn.Conv3d(ch, ch, kernel_size=1)
+        self.proj_out = nn.Conv3d(ch, ch, 1)
 
     def forward(self, x, temb=None):
-        #temb is not used here, but keeping signature same as other blocks
         B, C, T, H, W = x.shape
         h = self.norm(x)
-
-        # (B, C, T, H, W) -> (B*T, H*W, C)
-        h = rearrange(h, 'b c t h w -> (b t) (h w) c')
+        if self.pos_emb is not None:
+            h = self.pos_emb(h)              # (B,C,T,H,W)
+        h = rearrange(h, 'b c t h w -> (b t) (h w) c')  # (BT, HW, C)
         h = self.attn(h)
-        # back: (B*T, H*W, C) -> (B, C, T, H, W)
         h = rearrange(h, '(b t) (h w) c -> b c t h w', b=B, t=T, h=H, w=W)
-
         return x + self.proj_out(h)
 
 class TemporalAttnBlock(nn.Module):
-    """
-    Temporal self-attention per spatial location.
-    Input/Output: (B, C, T, H, W)
-    """
-    def __init__(self, ch, num_heads=4):
+    def __init__(self, ch, num_heads=4, pos_emb: nn.Embedding | None = None):
         super().__init__()
         self.norm = Normalize3D(ch)
         self.attn = Attention(dim=ch, num_heads=num_heads)
-        self.proj_out = nn.Conv3d(ch, ch, kernel_size=1)
+        self.proj_out = nn.Conv3d(ch, ch, 1)
+        self.pos_emb = pos_emb  # should map (T,) -> (T, ch)
 
     def forward(self, x, temb=None):
-        #temb is not used here, but keeping signature same as other blocks
         B, C, T, H, W = x.shape
         h = self.norm(x)
+        h = rearrange(h, 'b c t h w -> (b h w) t c')  # (BHW, T, C)
 
-        # (B, C, T, H, W) -> (B*H*W, T, C)
-        h = rearrange(h, 'b c t h w -> (b h w) t c')
+        if self.pos_emb is not None:
+            pos = self.pos_emb(torch.arange(T, device=h.device))  # (T, C)
+            pos = pos.unsqueeze(0).expand(h.shape[0], -1, -1)     # (BHW, T, C)
+            h = h + pos
+
         h = self.attn(h)
-        # back: (B*H*W, T, C) -> (B, C, T, H, W)
         h = rearrange(h, '(b h w) t c -> b c t h w', b=B, h=H, w=W)
-
         return x + self.proj_out(h)
 
 class CrossAttnBlock3D(nn.Module):
     """
-    Cross-attention with conditioning tokens.
+    Cross-attention on context tokens.
     x:   (B, C, T, H, W)
     ctx: (B, N, Dctx)
     """
@@ -172,7 +229,7 @@ class CrossAttnBlock3D(nn.Module):
         self.to_v = nn.Linear(ctx_dim, ch)
         self.proj_out = nn.Conv3d(ch, ch, kernel_size=1)
 
-    def forward(self, x, ctx):
+    def forward(self, x, ctx, temb=None):
         B, C, T, H, W = x.shape
         h = self.norm(x)
 

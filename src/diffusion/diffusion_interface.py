@@ -61,5 +61,6 @@ class DiffusionInterface:
             # x0_hat estimate for eps-pred:
             x0_hat = xt - sigma * eps_hat
             phys_loss = physics_loss_fn(x0_hat, cond)
+            assert phys_loss.requires_grad, "Physics loss is detached (check for no_grad())"
             total = total + cfg.w_physics * phys_loss
         return total, data_loss, phys_loss
