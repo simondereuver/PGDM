@@ -8,16 +8,15 @@ from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader, Subset
 
 from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, collate_fn_ldm_T
+from src.data.latent_scaling import estimate_latent_norm_stats
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
+from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 # from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
-from src.diffusion.edm_precond import EDMPrecond
-
-import torch
 
 def _shuffle_like(x: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
     return x[perm]
@@ -289,109 +288,6 @@ def compute_cond_sensitivity_metrics_sigma_binned(
 
     return out
 
-@torch.no_grad()
-def estimate_latent_norm_stats(
-    dl: DataLoader,
-    vae: torch.nn.Module,
-    device: torch.device,
-    n_batches: int = 200,
-    logvar_clamp=None,
-    use_posterior: bool = False,
-    seed: int = 0,
-):
-    """
-    Estimate normalization stats for the *exact latent tensor* fed to the UNet.
-
-    For your VAE, latents are typically: (B, C=64, 32, 32, 32)
-
-    Returns:
-      global_mean (float), global_std (float),
-      mean_c (np.ndarray shape (C,)), std_c (np.ndarray shape (C,)),
-      batches_used (int), latent_shape (tuple)
-    """
-    vae.eval()
-
-    # Deterministic noise for posterior sampling (if enabled)
-    gen = torch.Generator(device=device).manual_seed(int(seed))
-
-    # Global accumulators (scalar over all elements)
-    tot_n = 0
-    tot_sum = 0.0
-    tot_sumsq = 0.0
-
-    # Per-channel accumulators
-    sum_c = None
-    sumsq_c = None
-    n_c = 0
-
-    used = 0
-    latent_shape = None
-
-    it = iter(dl)
-    for _ in range(int(n_batches)):
-        try:
-            batch = next(it)
-        except StopIteration:
-            break
-        used += 1
-
-        x0_flux_trans, _cond = batch
-        x0_flux_trans = x0_flux_trans.to(device, non_blocking=True)
-
-        mu, logvar = vae.encoder(x0_flux_trans)
-        mu = mu.float()
-        logvar = logvar.float()
-
-        if latent_shape is None:
-            latent_shape = tuple(mu.shape)
-
-        if logvar_clamp is not None:
-            logvar = logvar.clamp(float(logvar_clamp[0]), float(logvar_clamp[1]))
-
-        if use_posterior:
-            std = torch.exp(0.5 * logvar)
-            eps = torch.randn_like(std, generator=gen)
-            z = mu + eps * std
-        else:
-            z = mu
-
-        z = z.float()
-
-        # ---- Global scalar stats ----
-        tot_sum += float(z.sum().double().cpu())
-        tot_sumsq += float((z * z).sum().double().cpu())
-        tot_n += z.numel()
-
-        # ---- Per-channel stats ----
-        # z: (B, C, ...)
-        if z.ndim < 2:
-            raise ValueError(f"Unexpected latent tensor shape: {tuple(z.shape)}")
-
-        dims = (0,) + tuple(range(2, z.ndim))  # sum over batch + all trailing dims
-        z_sum_c = z.sum(dim=dims).double().cpu()
-        z_sumsq_c = (z * z).sum(dim=dims).double().cpu()
-
-        if sum_c is None:
-            sum_c = z_sum_c.clone()
-            sumsq_c = z_sumsq_c.clone()
-        else:
-            sum_c += z_sum_c
-            sumsq_c += z_sumsq_c
-
-        trailing = int(np.prod(z.shape[2:])) if z.ndim > 2 else 1
-        n_c += int(z.shape[0]) * trailing
-
-    global_mean = tot_sum / max(tot_n, 1)
-    global_var = tot_sumsq / max(tot_n, 1) - global_mean * global_mean
-    global_std = float(max(global_var, 1e-12) ** 0.5)
-
-    mean_c = (sum_c / max(n_c, 1)).numpy().astype(np.float32)
-    var_c = (sumsq_c / max(n_c, 1) - (sum_c / max(n_c, 1)) ** 2).numpy()
-    std_c = np.sqrt(np.maximum(var_c, 1e-12)).astype(np.float32)
-
-    return float(global_mean), float(global_std), mean_c, std_c, int(used), latent_shape
-
-
 def make_or_load_split_indices(
     *,
     n: int,
@@ -659,15 +555,11 @@ def main():
     VAL_FRAC = 0.1
     SPLIT_SEED = 42
 
-    # --- latent target options ---
-    USE_POSTERIOR_LATENTS = False
-    LOGVAR_CLAMP = None  # e.g. (-10.0, 6.0)
     LATENT_STATS: dict[str, float] = {}
 
     # Latent normalization options
     USE_PER_CHANNEL_NORM = True
     LAT_NORM_BATCHES = 200  # estimate on first N batches from train loader
-    LAT_NORM_SEED = 0
 
     # Cond sensitivity probe (helps verify cond affects output)
     COND_PROBE_EVERY = 50
@@ -772,23 +664,33 @@ def main():
         drop_last=True,
     )
 
+    def _encode_latents(batch):
+        x0_flux_trans, _cond = batch
+        x0_flux_trans = x0_flux_trans.to(device, non_blocking=True)
+        mu, _ = vae.encoder(x0_flux_trans)
+        return mu.float()
+
     # -------------------
-    # Latent normalization stats (computed inside this script)
+    # Latent normalization stats
     # -------------------
-    latent_mean, latent_std, latent_mean_c, latent_std_c, batches_used, latent_shape = estimate_latent_norm_stats(
+    latent_stats = estimate_latent_norm_stats(
         dl=train_dl,
-        vae=vae,
+        encode_fn=_encode_latents,
         device=device,
         n_batches=LAT_NORM_BATCHES,
-        logvar_clamp=LOGVAR_CLAMP,
-        use_posterior=USE_POSTERIOR_LATENTS,
-        seed=LAT_NORM_SEED,
     )
+
+    latent_mean = latent_stats.global_mean
+    latent_std = latent_stats.global_std
+    latent_mean_c = latent_stats.mean_c
+    latent_std_c = latent_stats.std_c
+    batches_used = latent_stats.batches_used
+    latent_shape = latent_stats.latent_shape
 
     print(
         f"[latent norm] batches_used={batches_used} latent_shape={latent_shape} "
         f"global mean={latent_mean:+.3e} std={latent_std:.6f} "
-        f"per-ch std: min={latent_std_c.min():.6f} p50={float(np.median(latent_std_c)):.6f} max={latent_std_c.max():.6f}"
+        f"per-ch std: min={latent_stats.std_min:.6f} p50={latent_stats.std_p50:.6f} max={latent_stats.std_max:.6f}"
     )
 
     latent_std = max(latent_std, 1e-6)
@@ -835,16 +737,11 @@ def main():
 
     model = EDMPrecond(
         net=unet,
-        input_dims=(64, T, H_lat, W_lat),  # match your latent shape: (C,T,H,W)
+        input_dims=(64, T, H_lat, W_lat),
     ).to(device)
 
     SIGMA_MIN = 0.02
     SIGMA_MAX = 10.0
-    X0_AUX_WEIGHT = 0.5
-    HIGH_SIGMA_WEIGHT = 0.0
-    HIGH_SIGMA_WEIGHT_POW = 1.0
-    P_FORCE_SIGMA_MAX = 0.0
-    COND_DROP_PROB = 0.0
     schedule = ScheduleLogLinear(N=1000, sigma_min=SIGMA_MIN, sigma_max=SIGMA_MAX)
 
     # -------------------
@@ -857,23 +754,13 @@ def main():
         cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
 
         with torch.no_grad():
-            mu, logvar = vae.encoder(x0_flux_trans)
+            mu, _ = vae.encoder(x0_flux_trans)
             mu = mu.float()
-            logvar = logvar.float()
-
-            if LOGVAR_CLAMP is not None:
-                logvar = logvar.clamp(float(LOGVAR_CLAMP[0]), float(LOGVAR_CLAMP[1]))
-
-            if USE_POSTERIOR_LATENTS:
-                std = torch.exp(0.5 * logvar)
-                eps = torch.randn_like(std)
-                z_raw = mu + eps * std
-            else:
-                z_raw = mu
+            z_raw = mu
 
         # Normalize for diffusion
         if USE_PER_CHANNEL_NORM:
-            view = (1, -1) + (1,) * (z_raw.ndim - 2)  # -> (1,C,1,1,1) for your case
+            view = (1, -1) + (1,) * (z_raw.ndim - 2)  # -> (1,C,1,1,1)
             z = (z_raw - latent_mean_c_t.view(view)) / latent_std_c_t.view(view)
         else:
             z = (z_raw - latent_mean) / latent_std
@@ -882,10 +769,6 @@ def main():
         LATENT_STATS["mu_mean"] = float(mu.mean().detach().cpu())
         LATENT_STATS["mu_std"] = float(mu.std().detach().cpu())
         LATENT_STATS["mu_maxabs"] = float(mu.abs().max().detach().cpu())
-
-        LATENT_STATS["logvar_mean"] = float(logvar.mean().detach().cpu())
-        LATENT_STATS["logvar_std"] = float(logvar.std().detach().cpu())
-        LATENT_STATS["std_mean"] = float(torch.exp(0.5 * logvar).mean().detach().cpu())
 
         LATENT_STATS["z_mean_raw"] = float(z_raw.mean().detach().cpu())
         LATENT_STATS["z_std_raw"] = float(z_raw.std().detach().cpu())
@@ -899,7 +782,7 @@ def main():
     # Training setup
     # -------------------
     accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=2)
-    epochs = 150
+    epochs = 100
 
     dt_saved = float(params_list[0].get("dt_saved", 1.0))
     print("[INFO] dt_saved =", dt_saved)
@@ -925,7 +808,6 @@ def main():
             f"flux_scale={flux_scale:.6e}, transform_mode={flux_transform_mode}, eps={flux_scaler_eps:.1e}, "
             f"physics_loss={physics_name}, w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, "
             f"epochs={epochs}, "
-            f"latent_target={'posterior' if USE_POSTERIOR_LATENTS else 'mu'}, "
             f"latent_norm={'per_channel' if USE_PER_CHANNEL_NORM else 'global'} "
             f"(batches={batches_used})"
         ),
@@ -950,13 +832,6 @@ def main():
         accelerator=accelerator,
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
-        x0_aux_weight=X0_AUX_WEIGHT,
-        high_sigma_weight=HIGH_SIGMA_WEIGHT,
-        high_sigma_weight_pow=HIGH_SIGMA_WEIGHT_POW,
-        p_force_sigma_max=P_FORCE_SIGMA_MAX,
-        cond_drop_prob=COND_DROP_PROB,
-        sigma_min=SIGMA_MIN,
-        sigma_max=SIGMA_MAX,
     )
 
     try:
@@ -968,10 +843,6 @@ def main():
             writer.add_scalar("latent/mu_mean", LATENT_STATS.get("mu_mean", 0.0), st.global_step)
             writer.add_scalar("latent/mu_std", LATENT_STATS.get("mu_std", 0.0), st.global_step)
             writer.add_scalar("latent/mu_maxabs", LATENT_STATS.get("mu_maxabs", 0.0), st.global_step)
-
-            writer.add_scalar("latent/logvar_mean", LATENT_STATS.get("logvar_mean", 0.0), st.global_step)
-            writer.add_scalar("latent/logvar_std", LATENT_STATS.get("logvar_std", 0.0), st.global_step)
-            writer.add_scalar("latent/std_mean", LATENT_STATS.get("std_mean", 0.0), st.global_step)
 
             writer.add_scalar("latent/z_mean_raw", LATENT_STATS.get("z_mean_raw", 0.0), st.global_step)
             writer.add_scalar("latent/z_std_raw", LATENT_STATS.get("z_std_raw", 0.0), st.global_step)
@@ -1063,7 +934,10 @@ def main():
 
     torch.save(
         {
-            "state_dict": unet.state_dict(),
+            "state_dict": model.state_dict(),
+            "edm": {
+                "input_dims": tuple(model.input_dims),
+            },
             "vae_ckpt": vae_ckpt,
             "flux_scaler": scaler_meta,
             "split": {
@@ -1077,12 +951,10 @@ def main():
             "W": int(W),
             "T": int(T),
             "schedule": {"type": "loglinear", "N": 1000, "sigma_min": float(SIGMA_MIN), "sigma_max": float(SIGMA_MAX)},
-            "latent_target": "posterior_sample" if USE_POSTERIOR_LATENTS else "mu_only",
             "latent_norm": {
                 "mode": "per_channel" if USE_PER_CHANNEL_NORM else "global",
                 "batches_used": int(batches_used),
                 "latent_shape": tuple(latent_shape) if latent_shape is not None else None,
-                "target": "posterior_sample" if USE_POSTERIOR_LATENTS else "mu_only",
                 "global": {"mean": float(latent_mean), "std": float(latent_std)},
                 "per_channel": {"mean_c": latent_mean_c.astype(np.float32), "std_c": latent_std_c.astype(np.float32)},
             },

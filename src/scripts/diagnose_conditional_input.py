@@ -48,6 +48,7 @@ from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, colla
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
+from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 
 
@@ -137,6 +138,23 @@ def shuffle_cond(cond: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     bsz = next(iter(cond.values())).shape[0]
     perm = torch.randperm(bsz, device=next(iter(cond.values())).device)
     return {k: v[perm] for k, v in cond.items()}
+
+
+def load_dm_state_dict(model: torch.nn.Module, unet: torch.nn.Module, state_dict: dict):
+    """
+        Backward-compatible checkpoint loading:
+            1) old checkpoints saved as unet.state_dict() (raw keys)
+            2) wrapper checkpoints saved as model.state_dict() (keys prefixed with net.)
+    """
+    try:
+                unet.load_state_dict(state_dict, strict=True)
+                print("[load_state_dict] loaded raw UNet keys")
+        return
+    except RuntimeError:
+        pass
+
+        model.load_state_dict(state_dict, strict=True)
+        print("[load_state_dict] loaded wrapped EDM model keys")
 
 
 # -----------------------------
@@ -413,7 +431,7 @@ def main():
     # UNet
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
-    model = Unet(
+    unet = Unet(
         in_dim=H // 4,
         in_ch=64,
         out_ch=64,
@@ -426,14 +444,9 @@ def main():
         dropout=0.1,
         cond_map_channels=3,
     ).to(device)
-
-    # Load state dict (strict=True should work if architecture matches training)
-    try:
-        model.load_state_dict(dm["state_dict"], strict=True)
-    except RuntimeError as e:
-        print("[warn] strict=True load_state_dict failed, retrying strict=False")
-        print("       error:", str(e).splitlines()[0])
-        model.load_state_dict(dm["state_dict"], strict=False)
+    edm_input_dims = tuple(dm.get("edm", {}).get("input_dims", (64, T, H // 4, W // 4)))
+    model = EDMPrecond(net=unet, input_dims=edm_input_dims).to(device)
+    load_dm_state_dict(model=model, unet=unet, state_dict=dm["state_dict"])
 
     model.eval()
 

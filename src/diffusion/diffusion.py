@@ -82,13 +82,6 @@ def generate_train_sample(batch, schedule: Schedule):
 # Model methods
 def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
-                  x0_aux_weight: float = 0.0,
-                  high_sigma_weight: float = 0.0,
-                  high_sigma_weight_pow: float = 2.0,
-                  p_force_sigma_max: float = 0.0,
-                  cond_drop_prob: float = 0.0,
-                  sigma_min: float | None = None,
-                  sigma_max: float | None = None,
                   ):
     """
     Training loop generator for diffusion models.
@@ -142,28 +135,12 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                     cond = cond_model
                     phys_fn_eff = phys_wrapped
 
-                # ----- choose sigma_min/max from schedule if not given -----
-                sig_min = float(schedule.sigmas[0].item()) if sigma_min is None else float(sigma_min)
-                sig_max = float(schedule.sigmas[-1].item()) if sigma_max is None else float(sigma_max)
-
-                # ----- optionally force some samples to sigma_max -----
+                # broadcast sigma to x shape
                 B = x0.shape[0]
                 sigma_flat = sigma.view(B, -1)[:, 0]  # (B,)
-                if p_force_sigma_max > 0.0:
-                    u = torch.rand_like(sigma_flat)
-                    sigma_flat = torch.where(u < p_force_sigma_max,
-                                            torch.full_like(sigma_flat, sig_max),
-                                            sigma_flat)
-
-                # broadcast sigma to x shape
                 sigma_b = sigma_flat
                 while sigma_b.ndim < x0.ndim:
                     sigma_b = sigma_b.unsqueeze(-1)
-
-                # ----- optional cond dropout (CFG robustness) -----
-                if cond_drop_prob > 0.0 and isinstance(cond, dict):
-                    if float(torch.rand((), device=x0.device)) < cond_drop_prob:
-                        cond = {k: torch.zeros_like(v) for k, v in cond.items()}
 
                 # forward
                 xt = x0 + sigma_b * eps
@@ -173,19 +150,12 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 # per-sample noise loss
                 mse_eps = (eps_hat - eps).pow(2).flatten(1).mean(dim=1)  # (B,)
 
-                # sigma weighting (same idea as overfit)
-                if high_sigma_weight > 0.0:
-                    sigma_norm = ((sigma_flat - sig_min) / (sig_max - sig_min + 1e-12)).clamp(0.0, 1.0)
-                    sigma_w = 1.0 + high_sigma_weight * torch.pow(sigma_norm, high_sigma_weight_pow)
-                else:
-                    sigma_w = torch.ones_like(mse_eps)
-
-                data_loss = (sigma_w * mse_eps).mean()
+                data_loss = mse_eps.mean()
 
                 # x0 auxiliary
                 x0_hat = xt - sigma_b * eps_hat
                 mse_x0 = (x0_hat - x0).pow(2).flatten(1).mean(dim=1)
-                x0_aux = (sigma_w * mse_x0).mean()
+                x0_aux = mse_x0.mean()
 
                 # physics (if enabled)
                 if phys_fn_eff is not None:
@@ -193,7 +163,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 else:
                     phys_loss = x0.new_zeros(())
 
-                loss = loss_cfg.w_data * data_loss + x0_aux_weight * x0_aux + loss_cfg.w_physics * phys_loss
+                loss = loss_cfg.w_data * data_loss + loss_cfg.w_physics * phys_loss
             
                 accelerator.backward(loss)
                 optimizer.step()

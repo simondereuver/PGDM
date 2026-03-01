@@ -13,8 +13,8 @@ from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, colla
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
-from src.diffusion.embeddings import SigmaEmbedderSinCos
 from src.diffusion.edm_precond import EDMPrecond
+from src.diffusion.embeddings import SigmaEmbedderSinCos
 
 # -------------------------
 # Helpers: checkpoint stuff
@@ -108,6 +108,23 @@ def make_latent_norm_fns(dm: dict, device: torch.device):
     return norm, unnorm, "global"
 
 
+def load_dm_state_dict(model: torch.nn.Module, unet: torch.nn.Module, state_dict: dict):
+    """
+        Backward-compatible checkpoint loading:
+            1) old checkpoints saved as unet.state_dict() (raw keys)
+            2) wrapper checkpoints saved as model.state_dict() (keys prefixed with net.)
+    """
+    try:
+                unet.load_state_dict(state_dict, strict=True)
+                print("[load_state_dict] loaded raw UNet keys")
+        return
+    except RuntimeError:
+        pass
+
+        model.load_state_dict(state_dict, strict=True)
+        print("[load_state_dict] loaded wrapped EDM model keys")
+
+
 # -------------------------
 # Karras sigmas + EDM Heun
 # -------------------------
@@ -121,24 +138,11 @@ def karras_sigmas(sigma_min: float, sigma_max: float, steps: int, rho: float, de
 
 
 @torch.no_grad()
-def predict_eps_cfg(model, xt, sigma_in, cond: Optional[Dict[str, torch.Tensor]], cfg_scale: float):
-    if cond is None or cfg_scale is None or cfg_scale == 1.0:
-        return model.predict_eps(xt, sigma_in, cond=cond)
-
-    # "uncond" is zeroed maps/scalars
-    cond0 = {k: torch.zeros_like(v) for k, v in cond.items()}
-    eps_u = model.predict_eps(xt, sigma_in, cond=cond0)
-    eps_c = model.predict_eps(xt, sigma_in, cond=cond)
-    return eps_u + cfg_scale * (eps_c - eps_u)
-
-
-@torch.no_grad()
 def edm_heun_sampler(
     model,
     sigmas: torch.Tensor,
     xt: torch.Tensor,
     cond: Optional[Dict[str, torch.Tensor]] = None,
-    cfg_scale: float = 1.0,
     s_churn: float = 2.0,
     s_tmin: float = 5.0,
     s_tmax: float = 10.0,
@@ -163,7 +167,7 @@ def edm_heun_sampler(
             xt = xt + (sigma_hat**2 - sigma**2).sqrt() * eps
 
         sigma_in = sigma_hat.expand(B)               # (B,)
-        eps_hat = predict_eps_cfg(model, xt, sigma_in, cond, cfg_scale)
+        eps_hat = model.predict_eps(xt, sigma_in, cond=cond)
 
         dt = sigma_next - sigma_hat
         x_euler = xt + dt * eps_hat
@@ -172,7 +176,7 @@ def edm_heun_sampler(
             xt = x_euler
         else:
             sigma_next_in = sigma_next.expand(B)     # (B,)
-            eps_hat_2 = predict_eps_cfg(model, x_euler, sigma_next_in, cond, cfg_scale)
+            eps_hat_2 = model.predict_eps(x_euler, sigma_next_in, cond=cond)
             xt = xt + dt * 0.5 * (eps_hat + eps_hat_2)
 
         if debug and i in (0, 1, 2, 5, 10, 20, len(sigmas) - 3):
@@ -198,7 +202,6 @@ def main():
 
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--rho", type=float, default=7.0)
-    ap.add_argument("--cfg", type=float, default=3.0, help="CFG scale (1.0 disables)")
     ap.add_argument("--sigma_recon", type=float, default=1.0)
 
     ap.add_argument("--debug", action="store_true")
@@ -279,13 +282,9 @@ def main():
         dropout=0.1,
         cond_map_channels=8,
     ).to(device)
-
-    # IMPORTANT: DM checkpoint saved unet.state_dict(), so load into unet (NOT into EDMPrecond)
-    missing, unexpected = unet.load_state_dict(dm["state_dict"], strict=True)
-    print("[load_state_dict] unet loaded OK")
-
-    # wrap AFTER loading
-    model = EDMPrecond(net=unet, input_dims=(64, args.T, H_lat, W_lat)).to(device)
+    edm_input_dims = tuple(dm.get("edm", {}).get("input_dims", (64, args.T, H_lat, W_lat)))
+    model = EDMPrecond(net=unet, input_dims=edm_input_dims).to(device)
+    load_dm_state_dict(model=model, unet=unet, state_dict=dm["state_dict"])
     model.eval()
 
     # ---- latent norm fns (must match training) ----
@@ -328,7 +327,6 @@ def main():
             sigmas=sigmas_gen,
             xt=xt0,
             cond=cond,
-            cfg_scale=float(args.cfg),
             debug=bool(args.debug),
         )
         z_gen_raw = unnorm_lat(z_gen)
@@ -349,13 +347,12 @@ def main():
             dt_saved=float(dt_saved),
             mode="gen",
             sigma_max=float(sigma_max),
-            cfg=float(args.cfg),
             steps=int(args.steps),
             rho=float(args.rho),
         )
         print("[save]", os.path.join(args.out_dir, out_gen))
         manifest["items"].append(
-            {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(2.0), "cfg": float(args.cfg)}
+            {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(2.0)}
         )
 
         # -----------------
@@ -372,7 +369,6 @@ def main():
             sigmas=sigmas_recon,
             xt=xt_recon0,
             cond=cond,
-            cfg_scale=1.0,  # recon usually doesn't need guidance
             debug=bool(args.debug),
         )
         z_rec_raw = unnorm_lat(z_rec)
