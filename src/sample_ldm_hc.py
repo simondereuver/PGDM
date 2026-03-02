@@ -15,10 +15,9 @@ from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.embeddings import SigmaEmbedderSinCos
+from src.diffusion.diffusion import edm_heun_sampler
 
-# -------------------------
 # Helpers: checkpoint stuff
-# -------------------------
 def load_scaler_from_vae_ckpt(ckpt: dict) -> Tuple[FluxScaler, dict]:
     if "flux_scale" not in ckpt:
         raise KeyError("VAE checkpoint missing 'flux_scale'")
@@ -41,7 +40,6 @@ def load_scaler_from_vae_ckpt(ckpt: dict) -> Tuple[FluxScaler, dict]:
     }
     return scaler, meta
 
-
 def _ensure_map_nchw(x: torch.Tensor) -> torch.Tensor:
     """
     Ensure conditioning map is (B,1,H,W). Accepts:
@@ -57,7 +55,6 @@ def _ensure_map_nchw(x: torch.Tensor) -> torch.Tensor:
         return x.unsqueeze(0).unsqueeze(0)
     raise ValueError(f"Unexpected map shape for cond tensor: {tuple(x.shape)}")
 
-
 def assert_cond_ok(cond: Dict[str, torch.Tensor], *, cond_map_channels: int, cond_vec_dim: int):
     assert "maps" in cond and "vec" in cond, f"cond keys={list(cond.keys())}"
     maps = cond["maps"]
@@ -67,9 +64,7 @@ def assert_cond_ok(cond: Dict[str, torch.Tensor], *, cond_map_channels: int, con
     assert maps.shape[1] == cond_map_channels, (maps.shape, cond_map_channels)
     assert vec.shape[1] == cond_vec_dim, (vec.shape, cond_vec_dim)
 
-# -------------------------
 # Latent normalization I/O
-# -------------------------
 def make_latent_norm_fns(dm: dict, device: torch.device):
     ln = dm.get("latent_norm", None)
     if ln is None:
@@ -108,26 +103,12 @@ def make_latent_norm_fns(dm: dict, device: torch.device):
     return norm, unnorm, "global"
 
 
-def load_dm_state_dict(model: torch.nn.Module, unet: torch.nn.Module, state_dict: dict):
-    """
-        Backward-compatible checkpoint loading:
-            1) old checkpoints saved as unet.state_dict() (raw keys)
-            2) wrapper checkpoints saved as model.state_dict() (keys prefixed with net.)
-    """
-    try:
-        unet.load_state_dict(state_dict, strict=True)
-        print("[load_state_dict] loaded raw UNet keys")
-        return
-    except RuntimeError:
-        pass
+def load_dm_state_dict(model: torch.nn.Module, state_dict: dict):
+    """Load current DM checkpoints only (strict wrapper/model state dict)."""
+    model.load_state_dict(state_dict, strict=True)
+    print("[load_state_dict] loaded current EDM model keys")
 
-        model.load_state_dict(state_dict, strict=True)
-        print("[load_state_dict] loaded wrapped EDM model keys")
-
-
-# -------------------------
 # Karras sigmas + EDM Heun
-# -------------------------
 def karras_sigmas(sigma_min: float, sigma_max: float, steps: int, rho: float, device) -> torch.Tensor:
     if steps <= 0:
         raise ValueError("steps must be > 0")
@@ -137,57 +118,7 @@ def karras_sigmas(sigma_min: float, sigma_max: float, steps: int, rho: float, de
     return torch.cat([sig, sig.new_zeros(1)], dim=0)  # end at 0
 
 
-@torch.no_grad()
-def edm_heun_sampler(
-    model,
-    sigmas: torch.Tensor,
-    xt: torch.Tensor,
-    cond: Optional[Dict[str, torch.Tensor]] = None,
-    s_churn: float = 2.0,
-    s_tmin: float = 5.0,
-    s_tmax: float = 10.0,
-    s_noise: float = 1.0,
-    debug: bool = False,
-):
-    device = xt.device
-    B = xt.shape[0]
-
-    for i in range(len(sigmas) - 1):
-        sigma = sigmas[i].to(device)
-        sigma_next = sigmas[i + 1].to(device)
-
-        gamma = 0.0
-        if s_churn > 0.0 and (s_tmin <= float(sigma) <= s_tmax):
-            gamma = min(s_churn / (len(sigmas) - 1), np.sqrt(2) - 1.0)
-
-        sigma_hat = sigma * (1.0 + gamma)
-
-        if gamma > 0.0:
-            eps = torch.randn_like(xt) * s_noise
-            xt = xt + (sigma_hat**2 - sigma**2).sqrt() * eps
-
-        sigma_in = sigma_hat.expand(B)               # (B,)
-        eps_hat = model.predict_eps(xt, sigma_in, cond=cond)
-
-        dt = sigma_next - sigma_hat
-        x_euler = xt + dt * eps_hat
-
-        if float(sigma_next) == 0.0:
-            xt = x_euler
-        else:
-            sigma_next_in = sigma_next.expand(B)     # (B,)
-            eps_hat_2 = model.predict_eps(x_euler, sigma_next_in, cond=cond)
-            xt = xt + dt * 0.5 * (eps_hat + eps_hat_2)
-
-        if debug and i in (0, 1, 2, 5, 10, 20, len(sigmas) - 3):
-            print(f"[heun] i={i:03d} sig={float(sigma):.4f}->{float(sigma_next):.4f} xt std={xt.std().item():.3e}")
-
-    return xt
-
-
-# -------------------------
 # Main
-# -------------------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dm_ckpt", type=str, required=True)
@@ -204,7 +135,6 @@ def main():
     ap.add_argument("--rho", type=float, default=7.0)
     ap.add_argument("--sigma_recon", type=float, default=1.0)
 
-    ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
 
     torch.manual_seed(int(args.seed))
@@ -213,7 +143,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("device:", device)
 
-    # ---- load DM checkpoint (PyTorch 2.6 fix) ----
+    #load DM checkpoint
     dm = torch.load(args.dm_ckpt, map_location="cpu", weights_only=False)
 
     # output dir
@@ -222,7 +152,7 @@ def main():
         args.out_dir = os.path.join("outputs", "dm_samples", run_id)
     os.makedirs(args.out_dir, exist_ok=True)
 
-    # ---- load VAE + scaler from VAE ckpt referenced in DM ----
+    #load VAE + scaler from VAE ckpt referenced in DM
     vae_ckpt_path = dm["vae_ckpt"]
     vae_raw = torch.load(vae_ckpt_path, map_location="cpu", weights_only=False)
 
@@ -263,7 +193,7 @@ def main():
     rng = np.random.default_rng(int(args.seed))
     pick = rng.choice(all_idx, size=int(args.n), replace=False).tolist()
 
-    # ---- build UNet (MUST match training config) ----
+    # build UNet (MUST match training config)
     H_lat = args.H // 4
     W_lat = args.W // 4
     temb_ch = 512
@@ -284,10 +214,10 @@ def main():
     ).to(device)
     edm_input_dims = tuple(dm.get("edm", {}).get("input_dims", (64, args.T, H_lat, W_lat)))
     model = EDMPrecond(net=unet, input_dims=edm_input_dims).to(device)
-    load_dm_state_dict(model=model, unet=unet, state_dict=dm["state_dict"])
+    load_dm_state_dict(model=model, state_dict=dm["state_dict"])
     model.eval()
 
-    # ---- latent norm fns (must match training) ----
+    # latent norm fns (must match training)
     norm_lat, unnorm_lat, norm_mode = make_latent_norm_fns(dm, device)
     print("[latent_norm] mode:", norm_mode)
 
@@ -312,22 +242,20 @@ def main():
     for j, idx in enumerate(pick):
         x0_flux_trans, cond = get_one(idx)
 
-        # ---- encode GT to latent (raw) then normalize (what UNet was trained on) ----
+        # encode GT to latent (raw) then normalize (what UNet was trained on)
         with torch.no_grad():
             mu, logvar = vae.encoder(x0_flux_trans)
             z0_raw = mu.float()  # matches USE_POSTERIOR_LATENTS=False training
         z0 = norm_lat(z0_raw)
 
-        # -----------------
-        # A) Generation from pure noise
-        # -----------------
+
+        # Generation from pure noise
         xt0 = torch.randn_like(z0) * sigmas_gen[0]
         z_gen = edm_heun_sampler(
             model=model,
             sigmas=sigmas_gen,
             xt=xt0,
             cond=cond,
-            debug=bool(args.debug),
         )
         z_gen_raw = unnorm_lat(z_gen)
 
@@ -355,9 +283,8 @@ def main():
             {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(2.0)}
         )
 
-        # -----------------
+        #-
         # B) Recon sanity test: start from z0 + sigma*eps and denoise sigma->0
-        # -----------------
         sigma_recon = float(args.sigma_recon)
         sigmas_recon = karras_sigmas(sigma_min=sigma_min, sigma_max=sigma_recon, steps=int(args.steps), rho=float(args.rho), device=device)
 
@@ -369,7 +296,6 @@ def main():
             sigmas=sigmas_recon,
             xt=xt_recon0,
             cond=cond,
-            debug=bool(args.debug),
         )
         z_rec_raw = unnorm_lat(z_rec)
 

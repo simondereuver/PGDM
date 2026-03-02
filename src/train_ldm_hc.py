@@ -17,276 +17,10 @@ from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 # from src.diffusion.physics_loss.hc_loss import hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
-
-def _shuffle_like(x: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
-    return x[perm]
-
-def _zero_like(x: torch.Tensor) -> torch.Tensor:
-    return torch.zeros_like(x)
-
-def _broadcast_sigma(sigma: torch.Tensor, xt: torch.Tensor) -> torch.Tensor:
-    # sigma: (B,) -> (B,1,1,1,1) to match (B,C,T,H,W)
-    while sigma.ndim < xt.ndim:
-        sigma = sigma[:, None]
-    return sigma
-
-@torch.no_grad()
-def compute_collapse_metrics_sigma_binned(
-    *,
-    model: torch.nn.Module,
-    xt: torch.Tensor,          # (B,C,T,H,W)
-    sigma: torch.Tensor,       # (B,) or broadcasted
-    cond: dict[str, torch.Tensor],
-    eval_batch_cap: int = 32,
-    sigma_min: float = 0.02,
-    sigma_max: float = 10.0,
-) -> dict:
-    """
-    Per sigma-bin collapse metrics:
-      - x0_hat std
-      - mean(|x0_hat|)
-      - shortcut error: ||eps_hat - xt/sigma|| / ||eps_hat||
-    """
-    was_training = model.training
-    model.eval()
-
-    B = xt.shape[0]
-    # sigma may be broadcasted like (B,1,1,1,1); collapse to (B,)
-    s = sigma.view(B, -1)[:, 0].detach()
-
-    # log-space thirds
-    lo = float(torch.log(torch.tensor(sigma_min)))
-    hi = float(torch.log(torch.tensor(sigma_max)))
-    t1 = lo + (hi - lo) / 3.0
-    t2 = lo + 2.0 * (hi - lo) / 3.0
-
-    log_s = torch.log(s.clamp_min(1e-12))
-    bins = {
-        "low":  torch.nonzero(log_s <= t1, as_tuple=False).view(-1),
-        "mid":  torch.nonzero((log_s > t1) & (log_s <= t2), as_tuple=False).view(-1),
-        "high": torch.nonzero(log_s > t2, as_tuple=False).view(-1),
-    }
-
-    def slice_cond(c: dict[str, torch.Tensor], idx: torch.Tensor) -> dict[str, torch.Tensor]:
-        out = {}
-        for k, v in c.items():
-            if torch.is_tensor(v) and v.shape[0] == B:
-                out[k] = v[idx]
-            else:
-                out[k] = v
-        return out
-
-    def broadcast_sigma(sb: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        # sb is (b,), return (b,1,1,1,1)
-        while sb.ndim < x.ndim:
-            sb = sb[:, None]
-        return sb
-
-    out = {"bins": {}}
-
-    for name, idx in bins.items():
-        if idx.numel() == 0:
-            continue
-        use_n = min(int(eval_batch_cap), int(idx.numel()))
-        idx = idx[:use_n]
-
-        x = xt[idx]
-        sb = s[idx]
-        c = slice_cond(cond, idx)
-
-        eps_hat = model.predict_eps(x, sb, cond=c)
-
-        sb_b = broadcast_sigma(sb, x)
-        x0_hat = x - sb_b * eps_hat
-
-        x0_std = float(x0_hat.std().detach().cpu())
-        x0_absmean = float(x0_hat.abs().mean().detach().cpu())
-
-        # shortcut check: eps_hat ~ xt/sigma
-        eps_short = x / sb_b.clamp_min(1e-12)
-        num = (eps_hat - eps_short).pow(2).mean().sqrt()
-        den = eps_hat.pow(2).mean().sqrt().clamp_min(1e-12)
-        shortcut_rel = float((num / den).detach().cpu())
-
-        out["bins"][name] = {
-            "eval_b": use_n,
-            "sigma_mean": float(sb.mean().cpu()),
-            "sigma_min": float(sb.min().cpu()),
-            "sigma_max": float(sb.max().cpu()),
-            "x0_std": x0_std,
-            "x0_absmean": x0_absmean,
-            "eps_shortcut_rel": shortcut_rel,
-        }
-
-    if was_training:
-        model.train()
-    return out
-
-@torch.no_grad()
-def compute_cond_sensitivity_metrics_sigma_binned(
-    *,
-    model: torch.nn.Module,
-    xt: torch.Tensor,                     # (B,C,T,H,W)
-    sigma: torch.Tensor,                  # (B,)
-    cond: dict[str, torch.Tensor],        # contains "maps" (B,Cc,H,W), "vec" (B,D), plus optional extra keys
-    eval_batch_cap: int = 4,
-    sigma_min: float = 0.02,
-    sigma_max: float = 10.0,
-) -> dict:
-    """
-    Sigma-binned conditioning probe (NO sigma override).
-    Splits batch into low/mid/high sigma bins in log-space thirds, then computes:
-      eps rel(all) shuf/zero
-      x0  rel(all) shuf/zero
-      eps rel(maps) shuf/zero
-      eps rel(vec)  shuf/zero
-    """
-
-    was_training = model.training
-    model.eval()
-
-    B = xt.shape[0]
-    sigma = sigma.view(B, -1)[:, 0].detach()
-
-    # ---- sigma stats ----
-    sig_min = float(sigma.min().detach().cpu())
-    sig_med = float(sigma.median().detach().cpu())
-    sig_max = float(sigma.max().detach().cpu())
-
-    # ---- bin thresholds in log-space ----
-    lo = float(torch.log(torch.tensor(sigma_min)).cpu())
-    hi = float(torch.log(torch.tensor(sigma_max)).cpu())
-    t1 = lo + (hi - lo) / 3.0
-    t2 = lo + 2.0 * (hi - lo) / 3.0
-
-    log_s = torch.log(sigma.clamp_min(1e-12))
-    idx_low = torch.nonzero(log_s <= t1, as_tuple=False).view(-1)
-    idx_mid = torch.nonzero((log_s > t1) & (log_s <= t2), as_tuple=False).view(-1)
-    idx_high = torch.nonzero(log_s > t2, as_tuple=False).view(-1)
-
-    bins = {
-        "low": idx_low,
-        "mid": idx_mid,
-        "high": idx_high,
-    }
-
-    # helpers to slice cond
-    def slice_cond(c: dict[str, torch.Tensor], idx: torch.Tensor) -> dict[str, torch.Tensor]:
-        out = {}
-        for k, v in c.items():
-            if torch.is_tensor(v) and v.shape[0] == B:
-                out[k] = v[idx]
-            else:
-                out[k] = v
-        return out
-
-    def compute_one_bin(idx: torch.Tensor) -> dict[str, float] | None:
-        if idx.numel() == 0:
-            return None
-
-        # cap bin size
-        use_n = min(int(eval_batch_cap), int(idx.numel()))
-        idx = idx[:use_n]
-
-        x = xt[idx]
-        s = sigma[idx]
-        c = slice_cond(cond, idx)
-
-        # build permutations for shuffling within this bin
-        perm = torch.randperm(use_n, device=x.device)
-
-        # ---- base ----
-        eps_base = model.predict_eps(x, s, cond=c)
-
-        # all shuffled / all zero
-        c_all_shuf = {}
-        for k, v in c.items():
-            if torch.is_tensor(v) and v.shape[0] == use_n:
-                c_all_shuf[k] = _shuffle_like(v, perm)
-            else:
-                c_all_shuf[k] = v
-
-        c_all_zero = {}
-        for k, v in c.items():
-            if torch.is_tensor(v) and v.shape[0] == use_n:
-                c_all_zero[k] = _zero_like(v)
-            else:
-                c_all_zero[k] = v
-
-        eps_shuf = model.predict_eps(x, s, cond=c_all_shuf)
-        eps_zero = model.predict_eps(x, s, cond=c_all_zero)
-
-        # relative eps deltas
-        base_rms = eps_base.pow(2).mean().sqrt().clamp_min(1e-12)
-        eps_rel_all_shuf = ((eps_base - eps_shuf).pow(2).mean().sqrt() / base_rms)
-        eps_rel_all_zero = ((eps_base - eps_zero).pow(2).mean().sqrt() / base_rms)
-
-        # ---- x0 rel(all) via EDM identity x0_hat = xt - sigma*eps ----
-        s_b = _broadcast_sigma(s, x)
-        x0_base = x - s_b * eps_base
-        x0_shuf = x - s_b * eps_shuf
-        x0_zero = x - s_b * eps_zero
-
-        x0_base_rms = x0_base.pow(2).mean().sqrt().clamp_min(1e-12)
-        x0_rel_all_shuf = ((x0_base - x0_shuf).pow(2).mean().sqrt() / x0_base_rms)
-        x0_rel_all_zero = ((x0_base - x0_zero).pow(2).mean().sqrt() / x0_base_rms)
-
-        # ---- maps-only effect: shuffle/zero ONLY maps (keep vec fixed) ----
-        eps_rel_maps_shuf = torch.tensor(0.0, device=x.device)
-        eps_rel_maps_zero = torch.tensor(0.0, device=x.device)
-        if "maps" in c and torch.is_tensor(c["maps"]):
-            c_maps_shuf = dict(c)
-            c_maps_zero = dict(c)
-            c_maps_shuf["maps"] = _shuffle_like(c["maps"], perm)
-            c_maps_zero["maps"] = _zero_like(c["maps"])
-            eps_maps_shuf = model.predict_eps(x, s, cond=c_maps_shuf)
-            eps_maps_zero = model.predict_eps(x, s, cond=c_maps_zero)
-            eps_rel_maps_shuf = ((eps_base - eps_maps_shuf).pow(2).mean().sqrt() / base_rms)
-            eps_rel_maps_zero = ((eps_base - eps_maps_zero).pow(2).mean().sqrt() / base_rms)
-
-        # ---- vec-only effect: shuffle/zero ONLY vec (keep maps fixed) ----
-        eps_rel_vec_shuf = torch.tensor(0.0, device=x.device)
-        eps_rel_vec_zero = torch.tensor(0.0, device=x.device)
-        if "vec" in c and torch.is_tensor(c["vec"]):
-            c_vec_shuf = dict(c)
-            c_vec_zero = dict(c)
-            c_vec_shuf["vec"] = _shuffle_like(c["vec"], perm)
-            c_vec_zero["vec"] = _zero_like(c["vec"])
-            eps_vec_shuf = model.predict_eps(x, s, cond=c_vec_shuf)
-            eps_vec_zero = model.predict_eps(x, s, cond=c_vec_zero)
-            eps_rel_vec_shuf = ((eps_base - eps_vec_shuf).pow(2).mean().sqrt() / base_rms)
-            eps_rel_vec_zero = ((eps_base - eps_vec_zero).pow(2).mean().sqrt() / base_rms)
-
-        return {
-            "eval_b": float(use_n),
-            "sigma_mean": float(s.mean().detach().cpu()),
-            "sigma_min": float(s.min().detach().cpu()),
-            "sigma_max": float(s.max().detach().cpu()),
-            # names aligned to your print
-            "eps_rel_all_shuf": float(eps_rel_all_shuf.detach().cpu()),
-            "eps_rel_all_zero": float(eps_rel_all_zero.detach().cpu()),
-            "x0_rel_all_shuf": float(x0_rel_all_shuf.detach().cpu()),
-            "x0_rel_all_zero": float(x0_rel_all_zero.detach().cpu()),
-            "eps_rel_maps_shuf": float(eps_rel_maps_shuf.detach().cpu()),
-            "eps_rel_maps_zero": float(eps_rel_maps_zero.detach().cpu()),
-            "eps_rel_vec_shuf": float(eps_rel_vec_shuf.detach().cpu()),
-            "eps_rel_vec_zero": float(eps_rel_vec_zero.detach().cpu()),
-        }
-
-    out = {
-        "sigma_batch": {"min": sig_min, "p50": sig_med, "max": sig_max},
-        "bins": {}
-    }
-
-    for name, idx in bins.items():
-        res = compute_one_bin(idx)
-        if res is not None:
-            out["bins"][name] = res
-
-    if was_training:
-        model.train()
-
-    return out
+from src.training_analytics.cond_probe import (
+    compute_cond_sensitivity_metrics_sigma_binned,
+    compute_collapse_metrics_sigma_binned,
+)
 
 def make_or_load_split_indices(
     *,
@@ -388,9 +122,7 @@ def make_subset_loader(
 
 
 def main():
-    # -------------------
     # Data config
-    # -------------------
     H = W = 128
     T = 32
     B = 4096
@@ -411,6 +143,8 @@ def main():
     COND_PROBE_EVERY = 50
     COND_PROBE_BATCH_CAP = 32
 
+    epochs = 150
+
     raw_flux, params_list = load_or_generate_heat_flux(
         H=H, W=W, T=T, B=B,
         include_T=False,  # physics-off mode
@@ -418,11 +152,11 @@ def main():
         seed=0,
     )
 
-    # Optional subset (still memmap-backed)
+    # Optional subset
     raw_flux = raw_flux[:train_B]
     params_list = params_list[:train_B]
 
-    # Persistent split file (so LDM/val/test are stable across runs)
+    # Persistent split file
     split_path = os.path.join(
         "data",
         "heat_conduction",
@@ -439,9 +173,7 @@ def main():
     print(f"[Split] train={len(idx_train)} val={len(idx_val)} test={len(idx_test)}")
     print(f"[Split] path={split_path}")
 
-    # -------------------
     # Load VAE + scaler meta (MUST match VAE training)
-    # -------------------
     vae_ckpt = "checkpoints/vae/20260227-141008/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
@@ -460,9 +192,7 @@ def main():
         f"eps={flux_scaler_eps:.1e}"
     )
 
-    # -------------------
     # Device / perf knobs
-    # -------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Using device:", device)
     print("num gpu available:", torch.cuda.device_count())
@@ -476,22 +206,18 @@ def main():
         except Exception:
             pass
 
-    # -------------------
-    # Build VAE (frozen)
-    # -------------------
+    # Build VAE
     vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
     vae.load_state_dict(ckpt["state_dict"])
     vae.eval()
     for p in vae.parameters():
         p.requires_grad_(False)
 
-    # -------------------
     # Dataset + split loaders
-    # -------------------
     batch_size = 16
-    num_workers = 0 if os.name == "nt" else 8  # Windows-safe
+    num_workers = 0 if os.name == "nt" else 8 # windows = 0, else 8 for linux
 
-    # IMPORTANT: LDMDataset applies scaler.forward_np() (asinh/linear/std) with NO clipping
+    #LDMDataset applies scaler.forward_np() (asinh/linear/std)
     base_ds = LDMDataset(
         raw_flux=raw_flux,
         raw_T=None,
@@ -516,9 +242,7 @@ def main():
         mu, _ = vae.encoder(x0_flux_trans)
         return mu.float()
 
-    # -------------------
     # Latent normalization stats
-    # -------------------
     latent_stats = estimate_latent_norm_stats(
         dl=train_dl,
         encode_fn=_encode_latents,
@@ -559,9 +283,7 @@ def main():
         drop_last=False,
     )
 
-    # -------------------
-    # UNet on latents
-    # -------------------
+    # UNet in latent space
     H_lat = H // 4  # VAE downsamples twice: 128 -> 64 -> 32
     W_lat = W // 4
     temb_ch = 512
@@ -590,9 +312,7 @@ def main():
     SIGMA_MAX = 10.0
     schedule = ScheduleLogLinear(N=1000, sigma_min=SIGMA_MIN, sigma_max=SIGMA_MAX)
 
-    # -------------------
     # Preprocess: encode x0 -> latent z (on the fly) + normalize
-    # -------------------
     def preprocess_batch(batch, device_):
         x0_flux_trans, cond = batch
 
@@ -611,24 +331,13 @@ def main():
         else:
             z = (z_raw - latent_mean) / latent_std
 
-        # Logging: mu/logvar, and raw vs normalized z
-        LATENT_STATS["mu_mean"] = float(mu.mean().detach().cpu())
-        LATENT_STATS["mu_std"] = float(mu.std().detach().cpu())
-        LATENT_STATS["mu_maxabs"] = float(mu.abs().max().detach().cpu())
-
-        LATENT_STATS["z_mean_raw"] = float(z_raw.mean().detach().cpu())
-        LATENT_STATS["z_std_raw"] = float(z_raw.std().detach().cpu())
-        LATENT_STATS["z_mean_n"] = float(z.mean().detach().cpu())
+        # Logging: normalized latent std
         LATENT_STATS["z_std_n"] = float(z.std().detach().cpu())
-        LATENT_STATS["z_maxabs_n"] = float(z.abs().max().detach().cpu())
 
         return z, cond
 
-    # -------------------
     # Training setup
-    # -------------------
     accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=2)
-    epochs = 100
 
     dt_saved = float(params_list[0].get("dt_saved", 1.0))
     print("[INFO] dt_saved =", dt_saved)
@@ -637,9 +346,7 @@ def main():
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.0)
     physics_name = "none"
 
-    # -------------------
     # Logging
-    # -------------------
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = os.path.join("runs", "dm", run_id)
     os.makedirs(log_dir, exist_ok=True)
@@ -665,9 +372,7 @@ def main():
     loss_cfg.w_physics = 0.0
     writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
 
-    # -------------------
-    # Training loop (TRAIN ONLY)
-    # -------------------
+    # Training loop
     loop = training_loop(
         loader=train_dl,
         model=model,
@@ -686,17 +391,9 @@ def main():
             writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
             writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
 
-            writer.add_scalar("latent/mu_mean", LATENT_STATS.get("mu_mean", 0.0), st.global_step)
-            writer.add_scalar("latent/mu_std", LATENT_STATS.get("mu_std", 0.0), st.global_step)
-            writer.add_scalar("latent/mu_maxabs", LATENT_STATS.get("mu_maxabs", 0.0), st.global_step)
-
-            writer.add_scalar("latent/z_mean_raw", LATENT_STATS.get("z_mean_raw", 0.0), st.global_step)
-            writer.add_scalar("latent/z_std_raw", LATENT_STATS.get("z_std_raw", 0.0), st.global_step)
-            writer.add_scalar("latent/z_mean_n", LATENT_STATS.get("z_mean_n", 0.0), st.global_step)
             writer.add_scalar("latent/z_std_n", LATENT_STATS.get("z_std_n", 0.0), st.global_step)
-            writer.add_scalar("latent/z_maxabs_n", LATENT_STATS.get("z_maxabs_n", 0.0), st.global_step)
 
-            # ---- Conditioning sensitivity probe ----
+            #Conditioning sensitivity probe, check if conditioning is affecting output
             if (
                 COND_PROBE_EVERY > 0
                 and isinstance(st.cond, dict)
@@ -722,10 +419,6 @@ def main():
                 )
 
                 for bin_name, m in collapse["bins"].items():
-                    writer.add_scalar(f"collapse/{bin_name}/x0_std", m["x0_std"], st.global_step)
-                    writer.add_scalar(f"collapse/{bin_name}/x0_absmean", m["x0_absmean"], st.global_step)
-                    writer.add_scalar(f"collapse/{bin_name}/eps_shortcut_rel", m["eps_shortcut_rel"], st.global_step)
-
                     print(
                         f"  [COLLAPSE {bin_name}] "
                         f"x0_std={m['x0_std']:.3e} mean|x0|={m['x0_absmean']:.3e} "
@@ -733,9 +426,6 @@ def main():
                     )
                 # log sigma batch stats
                 sb = metrics["sigma_batch"]
-                writer.add_scalar("cond_probe/sigma_min_batch", sb["min"], st.global_step)
-                writer.add_scalar("cond_probe/sigma_p50_batch", sb["p50"], st.global_step)
-                writer.add_scalar("cond_probe/sigma_max_batch", sb["max"], st.global_step)
 
                 # per-bin logs + prints
                 print(
@@ -744,16 +434,6 @@ def main():
                 )
 
                 for bin_name, m in metrics["bins"].items():
-                    # tensorboard
-                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_all_shuf",  m["eps_rel_all_shuf"],  st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_all_zero",  m["eps_rel_all_zero"],  st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/x0_rel_all_shuf",   m["x0_rel_all_shuf"],   st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/x0_rel_all_zero",   m["x0_rel_all_zero"],   st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_maps_shuf", m["eps_rel_maps_shuf"], st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_maps_zero", m["eps_rel_maps_zero"], st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_vec_shuf",  m["eps_rel_vec_shuf"],  st.global_step)
-                    writer.add_scalar(f"cond_probe/{bin_name}/eps_rel_vec_zero",  m["eps_rel_vec_zero"],  st.global_step)
-
                     # print EXACTLY your labels
                     print(
                         f"  [{bin_name}] eval_b={int(m['eval_b'])} "
@@ -772,9 +452,7 @@ def main():
     finally:
         writer.close()
 
-    # -------------------
-    # Save DM checkpoint (include scaler + split + latent norm!)
-    # -------------------
+    # Save DM checkpoint (include scaler + split + latent norm)
     os.makedirs("checkpoints", exist_ok=True)
     ckpt_out = f"checkpoints/unet3d_latent_lat64_phys={physics_name}_{run_id}.pt"
 

@@ -59,7 +59,6 @@ class Unet(nn.Module, DiffusionInterface):
         self.cond_map_channels = int(cond_map_channels)
         self.cond_vec_dim = int(cond_vec_dim)
         self.ctx_dim = int(ctx_dim)
-        self.input_dims = (self.in_ch, self.seq_len, self.in_dim, self.in_dim)
 
         self.debug_shapes = bool(debug_shapes)
         self.debug_max_forwards = int(debug_max_forwards)

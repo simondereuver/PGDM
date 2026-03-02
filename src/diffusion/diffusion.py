@@ -71,9 +71,7 @@ def generate_train_sample(batch, schedule: Schedule):
     else:
         x0, cond = batch, None
 
-    sigma = schedule.sample_batch(x0)
-    while len(sigma.shape) < len(x0.shape):
-        sigma = sigma.unsqueeze(-1)
+    sigma = schedule.sample_batch(x0)  # (B,)
     eps = torch.randn_like(x0)
     return x0, sigma, eps, cond
 
@@ -104,11 +102,9 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
 
             with accelerator.accumulate(model):
                 optimizer.zero_grad(set_to_none=True)
-                x0, sigma, eps, cond = generate_train_sample(batch, schedule)
+                x0, sigma_vec, eps, cond = generate_train_sample(batch, schedule)
 
                 # broadcast sigma to x shape
-                B = x0.shape[0]
-                sigma_vec = sigma.view(B, -1)[:, 0]  # (B,)
                 sigma_b = sigma_vec
                 while sigma_b.ndim < x0.ndim:
                     sigma_b = sigma_b.unsqueeze(-1)
@@ -135,7 +131,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 x0_hat = xt - sigma_b * eps_hat
 
                 # physics (if enabled)
-                if physics_loss_fn is not None:
+                if physics_loss_fn is not None and loss_cfg.w_physics > 0:
                     phys_loss = physics_loss_fn(x0_hat, cond)
                 else:
                     phys_loss = x0.new_zeros(())
@@ -163,49 +159,44 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
             )
 
 @torch.no_grad()
-def samples_edm_heun(
+def edm_heun_sampler(
     model: nn.Module,
     sigmas: torch.FloatTensor,
-    batchsize: int = 1,
-    xt: Optional[torch.FloatTensor] = None,
-    accelerator: Optional[Accelerator] = None,
+    xt: torch.FloatTensor,
     cond: Optional[object] = None,
-    # EDM churn params (set s_churn=0 for deterministic)
+    *,
     s_churn: float = 0.0,
     s_tmin: float = 0.0,
     s_tmax: float = float("inf"),
     s_noise: float = 1.0,
-    debug_print: bool = True,
-):
+    debug_print: bool = False,
+) -> torch.Tensor:
     """
     EDM-style sampler in sigma-space using Heun (2nd order).
     Assumes training parameterization: xt = x0 + sigma * eps, model predicts eps.
+
+    - Model is always called with sigma_vec shape (B,)
+    - Returns the final xt at sigma=0 (not a generator)
     """
     model.eval()
-    accelerator = accelerator or Accelerator()
-    device = accelerator.device
-
-    # init
-    if xt is None:
-        xt = model.rand_input(batchsize).to(device) * sigmas[0].to(device)
-    else:
-        xt = xt.to(device)
-
-    if debug_print:
-        print(f"[samples] init: sigma0={float(sigmas[0]):.4f} xt mean={xt.mean().item():+.3e} std={xt.std().item():.3e}")
+    device = xt.device
+    B = xt.shape[0]
 
     # move cond
     if cond is not None:
         if isinstance(cond, dict):
-            assert all(v.shape[0] == xt.shape[0] for v in cond.values())
+            assert all(torch.is_tensor(v) and v.shape[0] == B for v in cond.values())
             cond = {k: v.to(device) for k, v in cond.items()}
         else:
-            assert cond.shape[0] == xt.shape[0]
+            assert torch.is_tensor(cond) and cond.shape[0] == B
             cond = cond.to(device)
 
-    B = xt.shape[0]
+    if debug_print:
+        print(
+            f"[edm_heun_sampler] init: sigma0={float(sigmas[0]):.4f} "
+            f"xt mean={xt.mean().item():+.3e} std={xt.std().item():.3e}"
+        )
 
-    # iterate sigma -> sigma_next
     for i in range(len(sigmas) - 1):
         sigma = sigmas[i].to(device)
         sigma_next = sigmas[i + 1].to(device)
@@ -221,29 +212,26 @@ def samples_edm_heun(
             eps = torch.randn_like(xt) * s_noise
             xt = xt + (sigma_hat**2 - sigma**2).sqrt() * eps
 
-        # model sigma input: broadcast to xt dims
-        sigma_in = sigma_hat.expand(B)
-        while sigma_in.ndim < xt.ndim:
-            sigma_in = sigma_in.unsqueeze(-1)
-
-        eps_hat = model.predict_eps(xt, sigma_in, cond=cond)
+        # model sigma input must be (B,)
+        sigma_vec = sigma_hat.expand(B)  # (B,)
+        eps_hat = model.predict_eps(xt, sigma_vec, cond=cond)
 
         # Euler step in sigma-space: x_{next} = x + (sigma_next - sigma_hat) * eps_hat
         dt = sigma_next - sigma_hat
         x_euler = xt + dt * eps_hat
 
-        # Heun correction (skip if sigma_next==0 to avoid weird embeddings at 0)
+        # Heun correction (skip if sigma_next==0)
         if float(sigma_next) == 0.0:
             xt = x_euler
         else:
-            sigma_next_in = sigma_next.expand(B)
-            while sigma_next_in.ndim < xt.ndim:
-                sigma_next_in = sigma_next_in.unsqueeze(-1)
-
-            eps_hat_2 = model.predict_eps(x_euler, sigma_next_in, cond=cond)
+            sigma_next_vec = sigma_next.expand(B)  # (B,)
+            eps_hat_2 = model.predict_eps(x_euler, sigma_next_vec, cond=cond)
             xt = xt + dt * 0.5 * (eps_hat + eps_hat_2)
 
         if debug_print and i in (0, 1, 2, 5, 10, 20, len(sigmas) - 3):
-            print(f"[samples] i={i:03d} sig={float(sigma):.4f} -> {float(sigma_next):.4f} xt std={xt.std().item():.3e}")
+            print(
+                f"[edm_heun_sampler] i={i:03d} sig={float(sigma):.4f}->{float(sigma_next):.4f} "
+                f"xt std={xt.std().item():.3e}"
+            )
 
-        yield xt
+    return xt
