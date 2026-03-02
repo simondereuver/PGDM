@@ -4,6 +4,7 @@ Loss functions, prediction types, etc.
 """
 import torch
 import torch.nn.functional as F
+from torch import nn
 from dataclasses import dataclass
 from typing import Optional, Callable, Any
 
@@ -64,3 +65,17 @@ class DiffusionInterface:
             assert phys_loss.requires_grad, "Physics loss is detached (check for no_grad())"
             total = total + cfg.w_physics * phys_loss
         return total, data_loss, phys_loss
+
+
+def _broadcast_sigma(sigma: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """
+    sigma: (B,) or scalar (), returns broadcastable (B,1,1,...) like x.
+    """
+    B = x.shape[0]
+    if sigma.ndim == 0:
+        s = sigma.expand(B)
+    else:
+        s = sigma.view(B, -1)[:, 0]
+    while s.ndim < x.ndim:
+        s = s.unsqueeze(-1)
+    return s
