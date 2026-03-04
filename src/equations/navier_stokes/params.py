@@ -5,11 +5,11 @@ import numpy as np
 @dataclass
 class NSParamsMAC:
     # Resolution
-    nx: int = 192
-    ny: int = 64
+    nx: int = 128
+    ny: int = 128
 
     # Domain size
-    lx: float = 4.0
+    lx: float = 1.0
     ly: float = 1.0
 
     # Physical parameters
@@ -18,7 +18,7 @@ class NSParamsMAC:
 
     # Time
     dt: float = 2.5e-3
-    steps: int = 2000
+    steps: int = 3200
 
     # Reynolds parameterization (U=u_in_max, L=2R)
     Re: float | None = None
@@ -38,8 +38,8 @@ class NSParamsMAC:
     obstacle_char_length: float | None = None
 
     obstacle_radius: float = 0.12
-    obstacle_cx: float = 1.0
-    obstacle_cy: float | None = None  # defaults to ly/2
+    obstacle_cx: float = 0.5
+    obstacle_cy: float = 0.5
 
     # Inflow
     u_in_max: float = 1.0
@@ -57,7 +57,7 @@ class NSParamsMAC:
     cfl_safety: float = 0.5
     raise_on_cfl: bool = False
 
-    save_stride: int = 1       # store every k-th step
+    save_stride: int = 100       # store every k-th step
     save_div: bool = False     # almost always False
 
     def L_ref_for_re(self) -> float:

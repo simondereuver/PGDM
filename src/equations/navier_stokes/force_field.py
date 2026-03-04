@@ -1,17 +1,22 @@
 # force_field.py
 from __future__ import annotations
 from dataclasses import dataclass
+import os
 from typing import Dict
 
 import numpy as np
 
-from .solver import advect_velocity_semilag, faces_to_centers, laplace_u, laplace_v
+from .solver import advect_velocity_semilag, faces_to_centers, laplace_u, laplace_v, enforce_obstacle_faces
+
+_NS_FORCE_DEBUG_PRINTED = False
 
 @dataclass
 class ForceFieldParams:
     rho: float = 1.0
     mu: float = 1e-3
     obstacle_dilate_iters: int = 1
+    invalid_stencil_iters: int | None = None
+    invalid_wall_pad: int = 0
 
 def dilate_mask(mask: np.ndarray, iters: int = 2) -> np.ndarray:
     """4-neighborhood binary dilation."""
@@ -25,7 +30,222 @@ def dilate_mask(mask: np.ndarray, iters: int = 2) -> np.ndarray:
         m = grown
     return m
 
-def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams) -> np.ndarray:
+
+def grad_p_mac_to_centers(
+    p: np.ndarray,
+    dx: float,
+    dy: float,
+    phi_outflow: float = 0.0,
+    outflow_mode: str = "copy",
+) -> tuple[np.ndarray, np.ndarray]:
+    """MAC-aligned pressure gradient mapped back to centers.
+
+    p: center pressure (ny, nx)
+    returns: dpdx_c, dpdy_c with shape (ny, nx)
+    """
+    if p.ndim != 2:
+        raise ValueError("p must have shape (ny, nx)")
+    ny, nx = p.shape
+
+    dpdx_u = np.zeros((ny, nx + 1), dtype=np.float64)
+    dpdy_v = np.zeros((ny + 1, nx), dtype=np.float64)
+
+    dpdx_u[:, 1:nx] = (p[:, 1:] - p[:, :-1]) / dx
+    dpdx_u[:, 0] = 0.0
+    if outflow_mode == "copy":
+        dpdx_u[:, nx] = dpdx_u[:, nx - 1]
+    elif outflow_mode == "neumann0":
+        dpdx_u[:, nx] = 0.0
+    elif outflow_mode == "dirichlet":
+        dpdx_u[:, nx] = (float(phi_outflow) - p[:, nx - 1]) / dx
+    else:
+        raise ValueError("outflow_mode must be one of {'copy', 'neumann0', 'dirichlet'}")
+
+    dpdy_v[1:ny, :] = (p[1:, :] - p[:-1, :]) / dy
+    dpdy_v[0, :] = 0.0
+    dpdy_v[ny, :] = 0.0
+
+    dpdx_c = 0.5 * (dpdx_u[:, :-1] + dpdx_u[:, 1:])
+    dpdy_c = 0.5 * (dpdy_v[:-1, :] + dpdy_v[1:, :])
+    return dpdx_c, dpdy_c
+
+
+def compute_force_step(
+    uc: np.ndarray,
+    vc: np.ndarray,
+    uc_next: np.ndarray,
+    vc_next: np.ndarray,
+    p: np.ndarray,
+    mask_c: np.ndarray,
+    dx: float,
+    dy: float,
+    dt: float,
+    rho: float,
+    mu: float,
+    obstacle_dilate_iters: int = 1,
+    invalid_stencil_iters: int | None = None,
+    invalid_wall_pad: int = 0,
+    u_faces: np.ndarray | None = None,
+    v_faces: np.ndarray | None = None,
+    return_components: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    """Compute one center force step (fx, fy) using solver-consistent operators."""
+    if dt <= 0.0:
+        raise ValueError("dt must be positive")
+
+    uc = np.asarray(uc, dtype=np.float64)
+    vc = np.asarray(vc, dtype=np.float64)
+    uc_next = np.asarray(uc_next, dtype=np.float64)
+    vc_next = np.asarray(vc_next, dtype=np.float64)
+    p = np.asarray(p, dtype=np.float64)
+    mask_c = np.asarray(mask_c, dtype=bool)
+
+    if uc.shape != vc.shape or uc.shape != uc_next.shape or uc.shape != vc_next.shape or uc.shape != p.shape:
+        raise ValueError("uc/vc/uc_next/vc_next/p must all have the same shape (ny, nx)")
+    ny, nx = uc.shape
+    if mask_c.shape != (ny, nx):
+        raise ValueError("mask_c must have shape (ny, nx)")
+
+    if u_faces is None or v_faces is None:
+        u_faces_loc = np.zeros((ny, nx + 1), dtype=np.float64)
+        v_faces_loc = np.zeros((ny + 1, nx), dtype=np.float64)
+        u_faces_loc[:, 1:-1] = 0.5 * (uc[:, :-1] + uc[:, 1:])
+        u_faces_loc[:, 0] = uc[:, 0]
+        u_faces_loc[:, -1] = uc[:, -1]
+        v_faces_loc[1:-1, :] = 0.5 * (vc[:-1, :] + vc[1:, :])
+        v_faces_loc[0, :] = vc[0, :]
+        v_faces_loc[-1, :] = vc[-1, :]
+    else:
+        u_faces_loc = np.asarray(u_faces, dtype=np.float64).copy()
+        v_faces_loc = np.asarray(v_faces, dtype=np.float64).copy()
+        if u_faces_loc.shape != (ny, nx + 1):
+            raise ValueError(f"u_faces must have shape {(ny, nx + 1)}, got {u_faces_loc.shape}")
+        if v_faces_loc.shape != (ny + 1, nx):
+            raise ValueError(f"v_faces must have shape {(ny + 1, nx)}, got {v_faces_loc.shape}")
+
+    enforce_obstacle_faces(u_faces_loc, v_faces_loc, mask_c)
+
+    u_adv_faces, v_adv_faces = advect_velocity_semilag(u_faces_loc, v_faces_loc, dx, dy, dt, mask_c=mask_c)
+    uc_adv, vc_adv = faces_to_centers(u_adv_faces, v_adv_faces)
+
+    adv_u = (uc - uc_adv) / dt
+    adv_v = (vc - vc_adv) / dt
+
+    du_dt = (uc_next - uc) / dt
+    dv_dt = (vc_next - vc) / dt
+
+    dpdx, dpdy = grad_p_mac_to_centers(p, dx, dy, phi_outflow=0.0, outflow_mode="copy")
+
+    global _NS_FORCE_DEBUG_PRINTED
+    debug_force = os.environ.get("NS_FORCE_DEBUG", "0") == "1"
+    if debug_force and (not _NS_FORCE_DEBUG_PRINTED):
+        n_tail = min(5, nx)
+        tail_mask = np.zeros((ny, nx), dtype=bool)
+        tail_mask[:, nx - n_tail:] = True
+
+        mask_eval_dbg = (
+            dilate_mask(mask_c, iters=int(obstacle_dilate_iters))
+            if int(obstacle_dilate_iters) > 0
+            else mask_c
+        )
+        interior_mask = ~tail_mask
+        fluid_mask = ~mask_eval_dbg
+
+        tail_vals = np.abs(dpdx[tail_mask & fluid_mask])
+        interior_vals = np.abs(dpdx[interior_mask & fluid_mask])
+
+        tail_vals = tail_vals[np.isfinite(tail_vals)]
+        interior_vals = interior_vals[np.isfinite(interior_vals)]
+
+        def _p(v: np.ndarray, q: float) -> float:
+            if v.size == 0:
+                return float("nan")
+            return float(np.percentile(v, q))
+
+        print(
+            "NS_FORCE_DEBUG dpdx tails: "
+            f"outflow_last{n_tail} p99={_p(tail_vals, 99.0):.3e} p99.9={_p(tail_vals, 99.9):.3e} | "
+            f"interior p99={_p(interior_vals, 99.0):.3e} p99.9={_p(interior_vals, 99.9):.3e}"
+        )
+        _NS_FORCE_DEBUG_PRINTED = True
+
+    lap_u_faces = laplace_u(u_faces_loc, dx, dy)
+    lap_v_faces = laplace_v(v_faces_loc, dx, dy)
+    lap_uc = 0.5 * (lap_u_faces[:, :-1] + lap_u_faces[:, 1:])
+    lap_vc = 0.5 * (lap_v_faces[:-1, :] + lap_v_faces[1:, :])
+
+    term_dt_x = rho * du_dt
+    term_dt_y = rho * dv_dt
+    term_adv_x = rho * adv_u
+    term_adv_y = rho * adv_v
+    term_p_x = dpdx
+    term_p_y = dpdy
+    term_visc_x = -mu * lap_uc
+    term_visc_y = -mu * lap_vc
+
+    fx = term_dt_x + term_adv_x + term_p_x + term_visc_x
+    fy = term_dt_y + term_adv_y + term_p_y + term_visc_y
+
+    dilate_iters = int(obstacle_dilate_iters)
+    if dilate_iters < 0:
+        raise ValueError("obstacle_dilate_iters must be >= 0")
+
+    if invalid_stencil_iters is None:
+        stencil_iters = max(2, dilate_iters)
+    else:
+        stencil_iters = int(invalid_stencil_iters)
+    if stencil_iters < 0:
+        raise ValueError("invalid_stencil_iters must be >= 0")
+
+    touches_solid = dilate_mask(mask_c, iters=stencil_iters) if stencil_iters > 0 else mask_c
+    valid = ~touches_solid
+
+    wall_pad = int(invalid_wall_pad)
+    if wall_pad < 0:
+        raise ValueError("invalid_wall_pad must be >= 0")
+    if wall_pad > 0:
+        valid = valid.copy()
+        wp = min(wall_pad, min(ny, nx) // 2)
+        if wp > 0:
+            valid[:wp, :] = False
+            valid[-wp:, :] = False
+            valid[:, :wp] = False
+            valid[:, -wp:] = False
+
+    fx = fx.copy()
+    fy = fy.copy()
+    fx[~valid] = 0.0
+    fy[~valid] = 0.0
+
+    term_dt_x = term_dt_x.copy(); term_dt_x[~valid] = 0.0
+    term_dt_y = term_dt_y.copy(); term_dt_y[~valid] = 0.0
+    term_adv_x = term_adv_x.copy(); term_adv_x[~valid] = 0.0
+    term_adv_y = term_adv_y.copy(); term_adv_y[~valid] = 0.0
+    term_p_x = term_p_x.copy(); term_p_x[~valid] = 0.0
+    term_p_y = term_p_y.copy(); term_p_y[~valid] = 0.0
+    term_visc_x = term_visc_x.copy(); term_visc_x[~valid] = 0.0
+    term_visc_y = term_visc_y.copy(); term_visc_y[~valid] = 0.0
+
+    if not np.isfinite(fx).all() or not np.isfinite(fy).all():
+        raise ValueError("solver_consistent force field contains NaN/inf")
+
+    if return_components:
+        terms: dict[str, np.ndarray] = {
+            "term_dt_x": term_dt_x,
+            "term_dt_y": term_dt_y,
+            "term_adv_x": term_adv_x,
+            "term_adv_y": term_adv_y,
+            "term_p_x": term_p_x,
+            "term_p_y": term_p_y,
+            "term_visc_x": term_visc_x,
+            "term_visc_y": term_visc_y,
+            "valid_mask": valid,
+        }
+        return fx, fy, terms
+
+    return fx, fy
+
+def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams, *, debug: bool = False) -> np.ndarray:
     required = {"u", "p", "dx", "dy", "dt_frame", "rho", "mu", "mask"}
     missing = [k for k in required if k not in sim]
     if missing:
@@ -63,24 +283,11 @@ def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams) -> np.
         if not np.isclose(mu, mu_sim, rtol=1e-6, atol=1e-9):
             raise ValueError(f"mu mismatch: ff.mu={mu} vs sim.mu={mu_sim}")
 
-    def grad_scalar_center(p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Center gradients with central differences, one-sided at domain boundaries."""
-        dpdx = np.zeros_like(p)
-        dpdy = np.zeros_like(p)
-
-        dpdx[:, 1:-1] = (p[:, 2:] - p[:, :-2]) / (2.0 * dx)
-        dpdx[:, 0] = (p[:, 1] - p[:, 0]) / dx
-        dpdx[:, -1] = (p[:, -1] - p[:, -2]) / dx
-
-        dpdy[1:-1, :] = (p[2:, :] - p[:-2, :]) / (2.0 * dy)
-        dpdy[0, :] = (p[1, :] - p[0, :]) / dy
-        dpdy[-1, :] = (p[-1, :] - p[-2, :]) / dy
-        return dpdx, dpdy
-
     dilate_iters = int(getattr(ff, "obstacle_dilate_iters", 1)) if ff is not None else 1
     if dilate_iters < 0:
         raise ValueError("obstacle_dilate_iters must be >= 0")
-    mask_eval = dilate_mask(mask_c, iters=dilate_iters) if dilate_iters > 0 else mask_c
+    stencil_iters = getattr(ff, "invalid_stencil_iters", None) if ff is not None else None
+    wall_pad = int(getattr(ff, "invalid_wall_pad", 0)) if ff is not None else 0
 
     out = np.zeros((T - 1, ny, nx, 2), dtype=np.float32)
 
@@ -92,49 +299,54 @@ def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams) -> np.
         vc_next = U[t + 1, ..., 1]
         p = P[t]
 
-        # (a) centers -> faces (simple consistent mapping)
-        u_faces = np.zeros((ny, nx + 1), dtype=np.float64)
-        v_faces = np.zeros((ny + 1, nx), dtype=np.float64)
-        u_faces[:, 1:-1] = 0.5 * (uc[:, :-1] + uc[:, 1:])
-        u_faces[:, 0] = uc[:, 0]
-        u_faces[:, -1] = uc[:, -1]
-        v_faces[1:-1, :] = 0.5 * (vc[:-1, :] + vc[1:, :])
-        v_faces[0, :] = vc[0, :]
-        v_faces[-1, :] = vc[-1, :]
+        fx, fy = compute_force_step(
+            uc,
+            vc,
+            uc_next,
+            vc_next,
+            p,
+            mask_c,
+            dx,
+            dy,
+            dt,
+            rho,
+            mu,
+            obstacle_dilate_iters=dilate_iters,
+            invalid_stencil_iters=stencil_iters,
+            invalid_wall_pad=wall_pad,
+        )
 
-        # (b) semi-Lagrangian advection on faces, then back to centers
-        u_adv_faces, v_adv_faces = advect_velocity_semilag(u_faces, v_faces, dx, dy, dt, mask_c=mask_c)
-        uc_adv, vc_adv = faces_to_centers(u_adv_faces, v_adv_faces)
+        if debug:
+            abs_in = np.maximum(np.abs(fx[mask_c]), np.abs(fy[mask_c])) if np.any(mask_c) else np.array([], dtype=np.float64)
+            abs_out = np.maximum(np.abs(fx[~mask_c]), np.abs(fy[~mask_c])) if np.any(~mask_c) else np.array([], dtype=np.float64)
+            max_abs_inside = float(np.max(abs_in)) if abs_in.size > 0 else 0.0
+            max_abs_outside = float(np.max(abs_out)) if abs_out.size > 0 else 0.0
+            print(
+                f"[force_debug t={t}] pre-mask max_abs_inside={max_abs_inside:.3e} "
+                f"max_abs_outside={max_abs_outside:.3e}"
+            )
 
-        # (c) convective term consistent with semi-Lagrangian transport
-        adv_u = (uc - uc_adv) / dt
-        adv_v = (vc - vc_adv) / dt
-
-        # (d) forward time derivative
-        du_dt = (uc_next - uc) / dt
-        dv_dt = (vc_next - vc) / dt
-
-        # (e) pressure gradient on centers
-        dpdx, dpdy = grad_scalar_center(p)
-
-        # (f) viscous term via face Laplacians mapped to centers
-        lap_u_faces = laplace_u(u_faces, dx, dy)
-        lap_v_faces = laplace_v(v_faces, dx, dy)
-        lap_uc = 0.5 * (lap_u_faces[:, :-1] + lap_u_faces[:, 1:])
-        lap_vc = 0.5 * (lap_v_faces[:-1, :] + lap_v_faces[1:, :])
-
-        # (g) assemble
-        fx = rho * (du_dt + adv_u) + dpdx - mu * lap_uc
-        fy = rho * (dv_dt + adv_v) + dpdy - mu * lap_vc
-
-        # (h) mask handling
-        fx = fx.copy()
-        fy = fy.copy()
-        fx[mask_eval] = 0.0
-        fy[mask_eval] = 0.0
-
-        if not np.isfinite(fx).all() or not np.isfinite(fy).all():
-            raise ValueError("solver_consistent force field contains NaN/inf")
+            tol = 1e-12
+            in_fx_max = float(np.max(np.abs(fx[mask_c]))) if np.any(mask_c) else 0.0
+            in_fy_max = float(np.max(np.abs(fy[mask_c]))) if np.any(mask_c) else 0.0
+            if in_fx_max > tol or in_fy_max > tol:
+                bad_metric = np.maximum(np.abs(fx), np.abs(fy))
+                bad_metric[~mask_c] = -np.inf
+                flat_idx = np.argpartition(bad_metric.ravel(), -10)[-10:]
+                flat_idx = flat_idx[np.argsort(bad_metric.ravel()[flat_idx])[::-1]]
+                print("[force_debug] Post-mask inside-solid force assertion failed.")
+                print(f"[force_debug] max|fx|_inside={in_fx_max:.3e}, max|fy|_inside={in_fy_max:.3e}, tol={tol:.1e}")
+                print("[force_debug] Top offending solid-cell indices (j,i,fx,fy,max_abs):")
+                for idx_flat in flat_idx:
+                    val = bad_metric.ravel()[idx_flat]
+                    if not np.isfinite(val) or val < 0:
+                        continue
+                    j, i = np.unravel_index(int(idx_flat), bad_metric.shape)
+                    print(
+                        f"  ({int(j)}, {int(i)}): fx={float(fx[j, i]):.6e}, "
+                        f"fy={float(fy[j, i]):.6e}, max_abs={float(val):.6e}"
+                    )
+                raise ValueError("Forces inside solid are non-zero after masking.")
 
         out[t, ..., 0] = fx.astype(np.float32)
         out[t, ..., 1] = fy.astype(np.float32)

@@ -414,7 +414,7 @@ def simulation_step(
     # Apply BCs after correction
     apply_inflow_and_wall_bcs(u_new, v_new, params, yc)
 
-    p_new = p + phi
+    p_new = phi
     return u_new, v_new, p_new
 
 def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
