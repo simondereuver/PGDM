@@ -15,7 +15,7 @@ from src.diffusion.model_unet import Unet
 from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
-# from src.diffusion.physics_loss.hc_loss import hc_physics_loss
+from src.diffusion.physics_loss.hc_loss import hc_physics_loss, physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 from src.training_analytics.cond_probe import (
     compute_cond_sensitivity_metrics_sigma_binned,
@@ -174,7 +174,7 @@ def main():
     print(f"[Split] path={split_path}")
 
     # Load VAE + scaler meta (MUST match VAE training)
-    vae_ckpt = "checkpoints/vae/20260227-141008/vae_last.pt"
+    vae_ckpt = "checkpoints/vae/20260302-122225/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
 
@@ -342,8 +342,8 @@ def main():
     dt_saved = float(params_list[0].get("dt_saved", 1.0))
     print("[INFO] dt_saved =", dt_saved)
 
-    physics_fn = None
-    loss_cfg = LossConfig(w_data=1.0, w_physics=0.0)
+    physics_fn = physics_loss
+    loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
     physics_name = "none"
 
     # Logging
@@ -369,13 +369,13 @@ def main():
     steps_per_epoch = len(train_dl)
     batch_seen = 0
 
-    loss_cfg.w_physics = 0.0
+    #loss_cfg.w_physics = 0.0
     writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
-
     # Training loop
     loop = training_loop(
         loader=train_dl,
         model=model,
+        vae=vae,
         schedule=schedule,
         epochs=epochs,
         lr=1e-4,
@@ -383,6 +383,9 @@ def main():
         accelerator=accelerator,
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
+        channel_norm=USE_PER_CHANNEL_NORM,
+        latent_mean_c=latent_mean_c_t,
+        latent_std_c=latent_std_c_t
     )
 
     try:

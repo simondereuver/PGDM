@@ -1,8 +1,100 @@
 # src/diffusion/physics_loss/hc_loss.py
 import torch
 from torch.amp import autocast
+import torch.nn.functional as F
 
 
+def ddx(f, dx=1.0):
+    # f: (B, C, H, W)
+    return (F.pad(f, (0, 0, 0, 0))[..., :, 2:] - 
+            F.pad(f, (0, 0, 0, 0))[..., :, :-2]) / (2 * dx)
+
+def ddy(f, dy=1.0):
+    return (F.pad(f, (0, 0, 0, 0))[..., 2:, :] - 
+            F.pad(f, (0, 0, 0, 0))[..., :-2, :]) / (2 * dy)
+
+def central_diff_x(f, dx=1.0):
+    return (f[..., 2:] - f[..., :-2]) / (2 * dx)
+
+def central_diff_y(f, dy=1.0):
+    return (f[..., 2:, :] - f[..., :-2, :]) / (2 * dy)
+
+def divergence_loss(q, source, dx=1.0, dy=1.0):
+    qx, qy = q[:, 0:1], q[:, 1:2]
+
+    div_q = (
+        central_diff_x(qx, dx)[..., 1:-1, :] +
+        central_diff_y(qy, dy)[..., :, 1:-1]
+    )
+    src = source[..., 1:-1, 1:-1]
+    #print("div_q mean:", div_q.mean().item())
+    #print("div_q std:", div_q.std().item())
+    #print("src mean:", src.mean().item())
+    #print("src std:", src.std().item())
+    #print("residual std:", (div_q - src).std().item())
+    return torch.mean((div_q - src) ** 2)
+
+def curl_loss(q, dx=1.0, dy=1.0):
+    qx, qy = q[:, 0:1], q[:, 1:2]
+
+    curl = (
+        central_diff_x(qy, dx)[..., 1:-1, :] -
+        central_diff_y(qx, dy)[..., :, 1:-1]
+    )
+
+    return torch.mean(curl ** 2)
+
+def interface_loss(q, k, threshold=0.1):
+    # detect interfaces
+    grad_kx = torch.abs(central_diff_x(k))
+    grad_ky = torch.abs(central_diff_y(k))
+
+    interface_mask = (
+        grad_kx[..., 1:-1, :] + grad_ky[..., :, 1:-1]
+    ) > threshold
+
+    qx_jump = central_diff_x(q[:, 0:1])[..., 1:-1, :]
+    qy_jump = central_diff_y(q[:, 1:2])[..., :, 1:-1]
+
+    jump = qx_jump ** 2 + qy_jump ** 2
+
+    return torch.mean(jump * interface_mask.float())
+
+def source_alignment_loss(q, source, dx=1.0, dy=1.0):
+    grad_sx = central_diff_x(source, dx)[..., 1:-1, :]
+    grad_sy = central_diff_y(source, dy)[..., :, 1:-1]
+
+    qx = q[:, 0:1][..., 1:-1, 1:-1]
+    qy = q[:, 1:2][..., 1:-1, 1:-1]
+
+    cross = qx * grad_sy - qy * grad_sx
+    return torch.mean(cross ** 2)
+
+def flux_magnitude_loss(q):
+    return torch.mean(q ** 2)
+
+def physics_loss(q, k, source,
+                 w_div=1.0,
+                 w_curl=0.1,
+                 w_interface=0.01,
+                 w_align=0.01,
+                 w_mag=1e-4):
+
+    loss = 0.0
+    #print(w_div * divergence_loss(q, source))
+    #print(w_curl * curl_loss(q))
+    loss += w_div * divergence_loss(q, source)
+    loss += w_curl * curl_loss(q)
+
+    if w_interface > 0:
+        loss += w_interface * interface_loss(q, k)
+
+    if w_align > 0:
+        loss += w_align * source_alignment_loss(q, source)
+
+    loss += w_mag * flux_magnitude_loss(q)
+
+    return loss
 # -------------------------
 # Helpers
 # -------------------------
@@ -327,3 +419,10 @@ def hc_physics_loss(
         return L
 
     return physics_loss_fn
+
+def fourier_loss(q_hat:torch.Tensor, params):
+    grad = torch.grad(params)
+    q_x = torch.square(q_hat)
+    q_x = torch.square(q_hat)
+    loss = torch.square(torch.square())
+    return loss

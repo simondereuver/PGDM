@@ -159,8 +159,10 @@ def build_cond_from_params(params: dict, T: int, H: int, W: int, debug_cond: boo
         "vec": vec,                # (D,)
         # optional legacy keys if you still want them:
         "k": k_map.unsqueeze(0),    # (1,H,W)
+        "orig_k":k.unsqueeze(0),
         "blob": blob.unsqueeze(0),  # (1,H,W)
         "spower": torch.tensor([spower_norm], dtype=torch.float32),  # (1,)
+        "orig_spower": torch.tensor([spower], dtype=torch.float32),  # (1,)
     }
 
 class VAEDataset(Dataset):
@@ -348,10 +350,12 @@ def collate_fn_ldm_T(batch):
 
     # keep legacy too if you want debugging
     k_b    = torch.stack([c["k"] for c in conds], dim=0)          # (B,1,H,W)
+    o_k_b = torch.stack([c["orig_k"] for c in conds], dim=0)
     blob_b = torch.stack([c["blob"] for c in conds], dim=0)       # (B,1,H,W)
     sp_b   = torch.stack([c["spower"] for c in conds], dim=0)     # (B,1)
+    o_sp_b   = torch.stack([c["orig_spower"] for c in conds], dim=0)     # (B,1)
 
-    cond_b = {"maps": maps_b, "vec": vec_b, "k": k_b, "blob": blob_b, "spower": sp_b}
+    cond_b = {"maps": maps_b, "vec": vec_b, "k": k_b, "blob": blob_b, "spower": sp_b,"orig_k": o_k_b, "orig_spower": o_sp_b}
 
     if has_T:
         return x0_b, cond_b, T_b

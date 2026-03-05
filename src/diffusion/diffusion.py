@@ -75,10 +75,27 @@ def generate_train_sample(batch, schedule: Schedule):
     eps = torch.randn_like(x0)
     return x0, sigma, eps, cond
 
+
+
+def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
+    if per_channel:
+        # mean_c/std_c may be numpy arrays (pickle) or lists; convert robustly
+        mean_c_t = torch.as_tensor(mean_c, dtype=torch.float32, device=device)
+        std_c_t = torch.as_tensor(std_c, dtype=torch.float32, device=device).clamp_min(1e-6)
+
+        def norm(z_raw: torch.Tensor) -> torch.Tensor:
+            view = (1, -1) + (1,) * (z_raw.ndim - 2)  # (1,C,1,1,1)
+            return (z_raw - mean_c_t.view(view)) / std_c_t.view(view)
+
+        def unnorm(z_n: torch.Tensor) -> torch.Tensor:
+            view = (1, -1) + (1,) * (z_n.ndim - 2)
+            return z_n * std_c_t.view(view) + mean_c_t.view(view)
+
+        return norm, unnorm, "per_channel"
 # Model methods
-def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e-3,
+def training_loop(loader, model, vae, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
-                  debug_shapes: bool = False,
+                  debug_shapes: bool = False, channel_norm:bool = True, latent_mean_c:float = 0.1, latent_std_c:float = 0.1
                   ):
     """
     Training loop generator for diffusion models.
@@ -91,10 +108,12 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
     loss_cfg = loss_cfg or LossConfig()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
-
+    norm_lat, unnorm_lat, norm_mode = make_latent_norm_fns(channel_norm,latent_mean_c, latent_std_c, accelerator.device)
     global_step = 0
     printed_debug_shapes = False
-    for _ in (pbar := tqdm(range(epochs), desc="Training DM model")):
+    for p in vae.decoder.parameters():
+        p.requires_grad = False
+    for epoch in (pbar := tqdm(range(epochs), desc="Training DM model")):
         for batch in loader:
             if preprocess_batch is not None:
                 batch = preprocess_batch(batch, accelerator.device)
@@ -131,8 +150,13 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 x0_hat = xt - sigma_b * eps_hat
 
                 # physics (if enabled)
+                loss_cfg.w_physics = 1
                 if physics_loss_fn is not None and loss_cfg.w_physics > 0:
-                    phys_loss = physics_loss_fn(x0_hat, cond)
+                    x0_hat_scaled = unnorm_lat(x0_hat)
+                    B, T = cond["orig_spower"].shape[0], cond["orig_spower"].shape[1]
+                    vae.eval()
+                    decoded_x0_hat = vae.decoder(x0_hat_scaled)
+                    phys_loss = physics_loss_fn(decoded_x0_hat, cond["k"], cond["blob"] * cond["spower"].view(B, T,1,1,1))
                 else:
                     phys_loss = x0.new_zeros(())
 
