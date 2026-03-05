@@ -30,7 +30,7 @@ from src.data.hc_dataloader import load_or_generate_heat_flux, VAEDataset
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D, vae_loss
 
-from src.post_scaler_stats import sample_post_scaler_stats
+from src.scripts.post_scaler_stats import sample_post_scaler_stats
 
 # Performance knobs
 torch.backends.cudnn.benchmark = True
