@@ -78,6 +78,7 @@ def generate_train_sample(batch, schedule: Schedule):
 # Model methods
 def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
+                  x0_aux_weight: float = 0.0,
                   debug_shapes: bool = False,
                   ):
     """
@@ -123,20 +124,26 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                     )
                     printed_debug_shapes = True
 
-                # per-sample noise loss
+                                # per-sample noise loss
                 mse_eps = (eps_hat - eps).pow(2).flatten(1).mean(dim=1)  # (B,)
-
                 data_loss = mse_eps.mean()
 
+                # x0 auxiliary loss (OLD BEHAVIOR)
                 x0_hat = xt - sigma_b * eps_hat
+                mse_x0 = (x0_hat - x0).pow(2).flatten(1).mean(dim=1)  # (B,)
+                x0_aux = mse_x0.mean()
 
                 # physics (if enabled)
                 if physics_loss_fn is not None and loss_cfg.w_physics > 0:
-                    phys_loss = physics_loss_fn(x0_hat, cond)
+                    phys_loss = physics_loss_fn(x0_hat, cond, aux={"sigma": sigma_vec, "global_step": global_step})
                 else:
                     phys_loss = x0.new_zeros(())
 
-                loss = loss_cfg.w_data * data_loss + loss_cfg.w_physics * phys_loss
+                loss = (
+                    loss_cfg.w_data * data_loss
+                    + x0_aux_weight * x0_aux
+                    + loss_cfg.w_physics * phys_loss
+                )
             
                 accelerator.backward(loss)
                 optimizer.step()
@@ -156,6 +163,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 cond=cond,
                 batch=batch,
                 global_step=global_step,
+                x0_aux=x0_aux,
             )
 
 @torch.no_grad()

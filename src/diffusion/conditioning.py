@@ -46,7 +46,6 @@ class CondAdapter(nn.Module, ABC):
     ) -> AdaptedCond:
         raise NotImplementedError
 
-
 class HCCondAdapter(CondAdapter):
     """
     Heat-conduction conditioning adapter that preserves existing UNet behavior.
@@ -122,3 +121,9 @@ class HCCondAdapter(CondAdapter):
             ctx_by_res[r] = rearrange(feat2d, "b d h w -> b (h w) d")
 
         return AdaptedCond(inj_maps=inj_maps, temb_delta=temb_delta, ctx_by_res=ctx_by_res)
+
+class NSCondAdapter(HCCondAdapter):
+    """
+    Navier-Stokes conditioning adapter.
+    Functionally identical to HCCondAdapter, but named explicitly for NS use.
+    """

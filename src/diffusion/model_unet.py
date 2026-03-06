@@ -1,13 +1,17 @@
+# src/diffusion/model_unet.py
+
+from __future__ import annotations
+
 import torch
 from torch import nn
 import torch.nn.functional as F
-from einops import rearrange
 
 from .unet_parts import (
     Normalize3D, Upsample3D, Downsample3D, ResnetBlock3D,
     SpatialAttnBlock, TemporalAttnBlock, CrossAttnBlock3D, PositionalEncoding
 )
 from .diffusion_interface import DiffusionInterface
+from .conditioning import HCCondAdapter, CondAdapter
 
 
 class Unet(nn.Module, DiffusionInterface):
@@ -21,6 +25,7 @@ class Unet(nn.Module, DiffusionInterface):
     Output:
       eps_hat (B, out_ch, T, H, W)
     """
+
     def __init__(
         self,
         in_dim: int,
@@ -35,9 +40,11 @@ class Unet(nn.Module, DiffusionInterface):
         sig_embed: nn.Module | None = None,
 
         # conditioning
-        cond_map_channels: int = 8,   # maps channels
-        cond_vec_dim: int = 8,        # vec dim
+        cond_map_channels: int = 8,   # maps channels (HC=8, NS=5)
+        cond_vec_dim: int = 8,        # vec dim       (HC=8, NS=7)
         ctx_dim: int = 128,
+        cond_adapter: CondAdapter | None = None,
+        cond_adapter_cls: type[CondAdapter] | None = None,
 
         debug_shapes: bool = False,
         debug_max_forwards: int = 5,
@@ -60,6 +67,8 @@ class Unet(nn.Module, DiffusionInterface):
         self.cond_vec_dim = int(cond_vec_dim)
         self.ctx_dim = int(ctx_dim)
 
+        self.input_dims = (self.in_ch, self.seq_len, self.in_dim, self.in_dim)
+
         self.debug_shapes = bool(debug_shapes)
         self.debug_max_forwards = int(debug_max_forwards)
         self._debug_forward_count = 0
@@ -79,17 +88,34 @@ class Unet(nn.Module, DiffusionInterface):
         bottleneck_res = in_dim // (2 ** (len(channels) - 1))
         self.ctx_resolutions = sorted(set(list(self.attn_resolutions) + [bottleneck_res]))
 
-        # spatial pos enc per ctx resolution
+        # spatial pos enc per ctx resolution (adapter will use this)
         self.ctx_pos = nn.ModuleDict({
             str(r): PositionalEncoding(ctx_dim, r, r) for r in self.ctx_resolutions
         })
 
-        # time embedding for ctx tokens
+        # time embedding for ctx tokens (kept for compat / future use)
         self.ctx_time_emb = nn.Embedding(self.seq_len, ctx_dim)
         nn.init.normal_(self.ctx_time_emb.weight, std=0.02)
 
-        # maps -> ctx_dim (per-pixel 1x1 conv)
+        # maps -> ctx_dim (per-pixel 1x1 conv) (adapter will use this)
         self.cond_map_proj2d = nn.Conv2d(self.cond_map_channels, ctx_dim, kernel_size=1)
+
+        # Cond adapter
+        if cond_adapter is not None:
+            self.cond_adapter = cond_adapter
+        else:
+            if cond_adapter_cls is None:
+                raise ValueError(
+                    "Must provide cond_adapter instance or cond_adapter_cls "
+                    "(e.g. HCCondAdapter, NSCondAdapter) for conditioning logic."
+                )
+            self.cond_adapter = cond_adapter_cls(
+                vec_to_temb=self.cond_vec_mlp,
+                map_proj2d=self.cond_map_proj2d,
+                ctx_pos=self.ctx_pos,
+                cond_map_channels=self.cond_map_channels,
+                cond_vec_dim=self.cond_vec_dim,
+            )
 
         # ---- EARLY MAP INJECTION: conv_in takes x + maps ----
         self.conv_in = nn.Conv3d(
@@ -99,14 +125,6 @@ class Unet(nn.Module, DiffusionInterface):
             stride=1,
             padding=(0, 1, 1),
         )
-
-        #self.conv_in = nn.Conv3d(
-        #    in_ch,
-        #    channels[0],
-        #    kernel_size=(1, 3, 3),
-        #    stride=1,
-        #    padding=(0, 1, 1),
-        #)
 
         # down path
         self.down_blocks = nn.ModuleList()
@@ -192,28 +210,7 @@ class Unet(nn.Module, DiffusionInterface):
             nn.Conv3d(curr_ch, out_ch, kernel_size=(1, 3, 3), stride=1, padding=(0, 1, 1)),
         )
 
-    # ------------------ ctx builders ------------------
-
-    def _build_ctx_tokens_from_maps(self, *, maps: torch.Tensor) -> dict[int, torch.Tensor]:
-        """
-        maps: (B,C,H,W) static
-        returns: dict r -> (B, r*r, ctx_dim)    # spatial-only tokens
-        """
-        B, C, H, W = maps.shape
-        ctx_by_res = {}
-
-        for r in self.ctx_resolutions:
-            mr = F.interpolate(maps, size=(r, r), mode="area")   # (B,C,r,r)
-            feat = self.cond_map_proj2d(mr)                      # (B,ctx_dim,r,r)
-
-            # add spatial pos only (PositionalEncoding expects 5D => add T=1)
-            feat5 = feat[:, :, None]                             # (B,ctx_dim,1,r,r)
-            feat5 = self.ctx_pos[str(r)](feat5)                  # (B,ctx_dim,1,r,r)
-
-            feat2d = feat5.squeeze(2)                            # (B,ctx_dim,r,r)
-            ctx_by_res[r] = rearrange(feat2d, "b d h w -> b (h w) d")  # (B,r*r,ctx_dim)
-
-        return ctx_by_res
+    # ------------------ ctx helpers ------------------
 
     def _pick_ctx(self, ctx_by_res: dict[int, torch.Tensor], curr_res: int) -> torch.Tensor | None:
         if not ctx_by_res:
@@ -243,40 +240,39 @@ class Unet(nn.Module, DiffusionInterface):
         # sigma embedding
         temb = self.sig_embed(B, sigma_vec)  # (B,temb_ch)
 
-        # parse cond
-        maps = None
-        cvec = None
-        ctx_by_res = {}
+        # --- Adapt conditioning via adapter ---
+        adapted = self.cond_adapter(
+            x=x,
+            temb=temb,
+            sigma_vec=sigma_vec,
+            cond=cond,
+            ctx_resolutions=self.ctx_resolutions,
+            ctx_dim=self.ctx_dim,
+            temb_ch=self.temb_ch,
+            device=x.device,
+            dtype=x.dtype,
+        )
 
-        if cond is not None and isinstance(cond, dict):
-            if "vec" in cond:
-                cvec = cond["vec"].to(device=x.device, dtype=torch.float32)
-                if cvec.ndim == 1:
-                    cvec = cvec[None, :]
-                temb = temb + self.cond_vec_mlp(cvec).to(dtype=temb.dtype)
+        if adapted.temb_delta is not None:
+            temb = temb + adapted.temb_delta.to(dtype=temb.dtype)
 
-            if "maps" in cond:
-                maps = cond["maps"].to(device=x.device, dtype=x.dtype)
-                assert maps.ndim == 4 and maps.shape[0] == B, f"cond['maps'] must be (B,C,H,W), got {tuple(maps.shape)}"
-                assert maps.shape[1] == self.cond_map_channels, f"maps C={maps.shape[1]} != cond_map_channels={self.cond_map_channels}"
-                ctx_by_res = self._build_ctx_tokens_from_maps(maps=maps)
+        maps = adapted.inj_maps          # (B,Cc,H,W) or None
+        ctx_by_res = adapted.ctx_by_res  # dict res -> (B, r*r, ctx_dim)
 
-        ## ---- EARLY INJECTION ----
+        # ---- EARLY INJECTION ----
         Hx, Wx = x.shape[-2], x.shape[-1]
         T = x.shape[2]
-        
+
         if maps is None:
             maps = torch.zeros((B, self.cond_map_channels, Hx, Wx), device=x.device, dtype=x.dtype)
         else:
-            # maps: (B, Cc, Hm, Wm) -> (B, Cc, Hx, Wx)
             if maps.shape[-2:] != (Hx, Wx):
-                # "area" is good for continuous maps; for binary masks it becomes a soft coverage-fraction (often OK).
                 maps = F.interpolate(maps, size=(Hx, Wx), mode="area")
-        
+
         maps_3d = maps[:, :, None].expand(-1, -1, T, -1, -1)  # (B, Cc, T, Hx, Wx)
-        x_in = torch.cat([x, maps_3d], dim=1)
+        x_in = torch.cat([x, maps_3d], dim=1)                 # (B, in_ch+Cc, T, H, W)
         h = self.conv_in(x_in)
-        #h = self.conv_in(x)
+
         # down
         skips = []
         for i, (level_blocks, down) in enumerate(zip(self.down_blocks, self.downsamples)):

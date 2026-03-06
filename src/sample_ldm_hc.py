@@ -16,6 +16,7 @@ from src.diffusion.model_unet import Unet
 from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 from src.diffusion.diffusion import edm_heun_sampler
+from src.diffusion.conditioning import HCCondAdapter
 
 # Helpers: checkpoint stuff
 def load_scaler_from_vae_ckpt(ckpt: dict) -> Tuple[FluxScaler, dict]:
@@ -211,6 +212,7 @@ def main():
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=8,
+        cond_adapter_cls=HCCondAdapter,
     ).to(device)
     edm_input_dims = tuple(dm.get("edm", {}).get("input_dims", (64, args.T, H_lat, W_lat)))
     model = EDMPrecond(net=unet, input_dims=edm_input_dims).to(device)
