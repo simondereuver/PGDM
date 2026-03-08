@@ -1,6 +1,6 @@
-# ns2d_mac_fixed.py
+# solver.py
 """
-2D incompressible Navier Stokes on a MAC (staggered) grid with an obstacle mask.
+2D incompressible Navier-Stokes on a MAC (staggered) grid with an obstacle mask.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ def make_grid(params: NSParamsMAC) -> Tuple[np.ndarray, np.ndarray, float, float
     yc = (np.arange(params.ny) + 0.5) * dy
     return xc.astype(np.float64), yc.astype(np.float64), float(dx), float(dy)
 
+
 def inflow_profile(yc: np.ndarray, ly: float, u_in_max: float, kind: str) -> np.ndarray:
     if kind == "uniform":
         return np.full_like(yc, u_in_max, dtype=np.float64)
@@ -30,6 +31,7 @@ def inflow_profile(yc: np.ndarray, ly: float, u_in_max: float, kind: str) -> np.
         y = yc
         return 4.0 * u_in_max * y * (ly - y) / (ly * ly)
     raise ValueError(f"Unknown inflow_type: {kind}, currently supported: uniform, poiseuille")
+
 
 def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     """
@@ -50,6 +52,7 @@ def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     sdf[mask] = -dist_in[mask]
     return sdf
 
+
 ######## MAC operators ########
 
 def faces_to_centers(u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -57,15 +60,23 @@ def faces_to_centers(u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarr
     vc = 0.5 * (v[:-1, :] + v[1:, :])
     return uc, vc
 
+
 def div_mac(u: np.ndarray, v: np.ndarray, dx: float, dy: float) -> np.ndarray:
     return (u[:, 1:] - u[:, :-1]) / dx + (v[1:, :] - v[:-1, :]) / dy
 
-def grad_phi_to_faces(phi: np.ndarray, dx: float, dy: float, phi_outflow: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+
+def grad_phi_to_faces(
+    phi: np.ndarray,
+    dx: float,
+    dy: float,
+    phi_outflow: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Gradient of phi (centers) to faces.
+
     BCs:
       - x=0 (inflow): Neumann -> gx[:,0]=0
-      - x=L (outflow): Dirichlet -> phi boundary = phi_outflow, so gx[:,nx] = (phi_outflow - phi[:,nx-1]) / dx
+      - x=L (outflow): Dirichlet -> phi boundary = phi_outflow
       - y walls: Neumann -> gy[0]=gy[ny]=0
     """
     ny, nx = phi.shape
@@ -81,6 +92,7 @@ def grad_phi_to_faces(phi: np.ndarray, dx: float, dy: float, phi_outflow: float 
     gy[ny, :] = 0.0
     return gx, gy
 
+
 def laplace_u(u: np.ndarray, dx: float, dy: float) -> np.ndarray:
     out = np.zeros_like(u)
     inv_dx2 = 1.0 / (dx * dx)
@@ -95,6 +107,7 @@ def laplace_u(u: np.ndarray, dx: float, dy: float) -> np.ndarray:
     out[:, -1] = out[:, -2]
     return out
 
+
 def laplace_v(v: np.ndarray, dx: float, dy: float) -> np.ndarray:
     out = np.zeros_like(v)
     inv_dx2 = 1.0 / (dx * dx)
@@ -108,6 +121,7 @@ def laplace_v(v: np.ndarray, dx: float, dy: float) -> np.ndarray:
     out[:, 0] = out[:, 1]
     out[:, -1] = out[:, -2]
     return out
+
 
 ######## Semi-Lagrangian advection ########
 
@@ -135,6 +149,7 @@ def sample_bilinear_center(qc: np.ndarray, x: np.ndarray, y: np.ndarray, dx: flo
     q11 = qc[iy1, ix1]
 
     return (1.0 - sx) * (1.0 - sy) * q00 + sx * (1.0 - sy) * q10 + (1.0 - sx) * sy * q01 + sx * sy * q11
+
 
 def advect_velocity_semilag(
     u: np.ndarray,
@@ -188,11 +203,12 @@ def advect_velocity_semilag(
 
     return u_new, v_new
 
+
 def apply_inflow_and_wall_bcs(u: np.ndarray, v: np.ndarray, params: NSParamsMAC, yc: np.ndarray) -> None:
     """
-    Velocity Boundary Conditionss:
+    Velocity boundary conditions:
       - walls: no-slip (v=0 at y boundaries; u forced near walls)
-      - inflow: u[:,0]=profile, v[:,0]=0 (first interior v column)
+      - inflow: u[:,0]=profile, v[:,0]=0
       - outflow: no explicit velocity BC (projection controls flux via phi Dirichlet)
     """
     prof = inflow_profile(yc, params.ly, params.u_in_max, params.inflow_type)
@@ -205,6 +221,7 @@ def apply_inflow_and_wall_bcs(u: np.ndarray, v: np.ndarray, params: NSParamsMAC,
     v[0, :] = 0.0
     v[-1, :] = 0.0
 
+
 def enforce_obstacle_faces(
     u: np.ndarray,
     v: np.ndarray,
@@ -212,7 +229,8 @@ def enforce_obstacle_faces(
     *,
     return_masks: bool = False,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Clamp face velocities inside solids, optionally return solid face masks.
+    """
+    Clamp face velocities inside solids, optionally return solid face masks.
 
     solid_u: (ny, nx+1) faces adjacent to solid center cells
     solid_v: (ny+1, nx) faces adjacent to solid center cells
@@ -235,6 +253,7 @@ def enforce_obstacle_faces(
         return solid_u, solid_v
     return None
 
+
 def poisson_matrix_init(
     nx: int,
     ny: int,
@@ -242,7 +261,8 @@ def poisson_matrix_init(
     dy: float,
     mask_c: np.ndarray,
 ) -> sp.csr_matrix:
-    """Build A ≈ (-∇²) on centers with mixed domain BCs and solid obstacle masking.
+    """
+    Build A ≈ (-∇²) on centers with mixed domain BCs and solid obstacle masking.
 
     Domain BCs:
       - Neumann on x=0, y=0, y=Ly
@@ -251,8 +271,6 @@ def poisson_matrix_init(
     Obstacle handling:
       - For solid cells: phi is pinned to 0.
       - For fluid cells: couplings across faces adjacent to solids are removed (Neumann at obstacle).
-
-    This makes the Poisson solve consistent with a correction that only updates non-solid faces (not obstacles nor walls).
     """
     if mask_c.shape != (ny, nx):
         raise ValueError("mask_c must have shape (ny, nx)")
@@ -271,41 +289,52 @@ def poisson_matrix_init(
     for j in range(ny):
         for i in range(nx):
             k = idx(j, i)
-            
+
             if bool(mask_c[j, i]):
-                # Pin phi inside solids.
-                rows.append(k); cols.append(k); data.append(1.0)
+                rows.append(k)
+                cols.append(k)
+                data.append(1.0)
                 continue
 
             diag = 0.0
 
             # left: Neumann
             if i > 0 and (not bool(mask_c[j, i - 1])):
-                rows.append(k); cols.append(idx(j, i - 1)); data.append(-inv_dx2)
+                rows.append(k)
+                cols.append(idx(j, i - 1))
+                data.append(-inv_dx2)
                 diag += inv_dx2
 
             # right: Dirichlet at outflow when i==nx-1
             if i < nx - 1:
                 if not bool(mask_c[j, i + 1]):
-                    rows.append(k); cols.append(idx(j, i + 1)); data.append(-inv_dx2)
+                    rows.append(k)
+                    cols.append(idx(j, i + 1))
+                    data.append(-inv_dx2)
                     diag += inv_dx2
-                # else: obstacle Neumann -> no coupling
             else:
                 diag += inv_dx2
 
             # bottom: Neumann
             if j > 0 and (not bool(mask_c[j - 1, i])):
-                rows.append(k); cols.append(idx(j - 1, i)); data.append(-inv_dy2)
+                rows.append(k)
+                cols.append(idx(j - 1, i))
+                data.append(-inv_dy2)
                 diag += inv_dy2
 
             # top: Neumann
             if j < ny - 1 and (not bool(mask_c[j + 1, i])):
-                rows.append(k); cols.append(idx(j + 1, i)); data.append(-inv_dy2)
+                rows.append(k)
+                cols.append(idx(j + 1, i))
+                data.append(-inv_dy2)
                 diag += inv_dy2
 
-            rows.append(k); cols.append(k); data.append(diag)
+            rows.append(k)
+            cols.append(k)
+            data.append(diag)
 
     return sp.csr_matrix((data, (rows, cols)), shape=(n, n))
+
 
 def solve_poisson(
     A: sp.csr_matrix,
@@ -322,10 +351,66 @@ def solve_poisson(
         return np.asarray(phi_flat, dtype=np.float64).reshape(ny, nx)
 
     phi_flat, info = spla.cg(A, b, rtol=tol, atol=0.0, maxiter=maxiter)
+    if info < 0:
+        raise RuntimeError("Poisson CG failed with an illegal input or breakdown.")
+    if info > 0:
+        raise RuntimeError(f"Poisson CG did not converge within {maxiter} iterations (info={info}).")
 
-    if info != 0:
-        pass
     return phi_flat.reshape(ny, nx)
+
+
+def project_velocity(
+    u_star: np.ndarray,
+    v_star: np.ndarray,
+    params: NSParamsMAC,
+    dx: float,
+    dy: float,
+    yc: np.ndarray,
+    A: sp.csr_matrix,
+    A_factor: Optional[object],
+    mask_c: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Project a face-velocity field onto a divergence-controlled field using the same
+    BC/obstacle logic as the main solver step.
+    Returns:
+      u_new, v_new, phi
+    """
+    apply_inflow_and_wall_bcs(u_star, v_star, params, yc)
+    solid_u, solid_v = enforce_obstacle_faces(u_star, v_star, mask_c, return_masks=True)
+
+    fixed_u = np.zeros_like(u_star, dtype=bool)
+    fixed_v = np.zeros_like(v_star, dtype=bool)
+    fixed_u[:, 0] = True
+    fixed_u[0, :] = True
+    fixed_u[-1, :] = True
+    fixed_v[:, 0] = True
+    fixed_v[0, :] = True
+    fixed_v[-1, :] = True
+
+    div_star = div_mac(u_star, v_star, dx, dy).astype(np.float64)
+    div_star = div_star.copy()
+    div_star[mask_c] = 0.0
+
+    rhs_lap = (params.rho / params.dt) * div_star  # ∇²phi = rhs_lap
+    phi = solve_poisson(A, -rhs_lap, A_factor, params.poisson_tol, params.poisson_maxiter)
+
+    gpx, gpy = grad_phi_to_faces(phi, dx, dy, phi_outflow=0.0)
+
+    u_new = u_star.copy()
+    v_new = v_star.copy()
+    upd_u = ~(solid_u | fixed_u)
+    upd_v = ~(solid_v | fixed_v)
+
+    scale = params.dt / params.rho
+    u_new[upd_u] -= scale * gpx[upd_u]
+    v_new[upd_v] -= scale * gpy[upd_v]
+
+    apply_inflow_and_wall_bcs(u_new, v_new, params, yc)
+    enforce_obstacle_faces(u_new, v_new, mask_c)
+
+    return u_new, v_new, phi
+
 
 def simulation_step(
     u: np.ndarray,
@@ -353,7 +438,6 @@ def simulation_step(
 
     # Advection
     u_adv, v_adv = advect_velocity_semilag(u, v, dx, dy, params.dt, mask_c=mask_c)
-
     apply_inflow_and_wall_bcs(u_adv, v_adv, params, yc)
     enforce_obstacle_faces(u_adv, v_adv, mask_c)
 
@@ -381,48 +465,29 @@ def simulation_step(
     u_star = u_adv + params.dt * (u_diff + fx_u)
     v_star = v_adv + params.dt * (v_diff + fy_v)
 
-    apply_inflow_and_wall_bcs(u_star, v_star, params, yc)
-    solid_u, solid_v = enforce_obstacle_faces(u_star, v_star, mask_c, return_masks=True)
-
-    fixed_u = np.zeros_like(u_star, dtype=bool)
-    fixed_v = np.zeros_like(v_star, dtype=bool)
-    fixed_u[:, 0] = True
-    fixed_u[0, :] = True
-    fixed_u[-1, :] = True
-    fixed_v[:, 0] = True
-    fixed_v[0, :] = True
-    fixed_v[-1, :] = True
-
-    div_star = div_mac(u_star, v_star, dx, dy).astype(np.float64)
-    div_star = div_star.copy()
-    div_star[mask_c] = 0.0
-
     # Projection
-    rhs_lap = (params.rho / params.dt) * div_star  # ∇² phi = rhs_lap
-    phi = solve_poisson(A, -rhs_lap, A_factor, params.poisson_tol, params.poisson_maxiter)  # A ≈ (-∇²)
+    u_new, v_new, p_new = project_velocity(
+        u_star,
+        v_star,
+        params,
+        dx,
+        dy,
+        yc,
+        A,
+        A_factor,
+        mask_c,
+    )
 
-    gpx, gpy = grad_phi_to_faces(phi, dx, dy, phi_outflow=0.0)
-    # Obstacle/BC-consistent correction: only update faces that won't be overwritten
-    u_new = u_star.copy()
-    v_new = v_star.copy()
-    upd_u = ~(solid_u | fixed_u)
-    upd_v = ~(solid_v | fixed_v)
-    scale = params.dt / params.rho
-    u_new[upd_u] -= scale * gpx[upd_u]
-    v_new[upd_v] -= scale * gpy[upd_v]
-
-    # Apply BCs after correction
-    apply_inflow_and_wall_bcs(u_new, v_new, params, yc)
-
-    p_new = phi
     return u_new, v_new, p_new
 
 def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
+    # local import to avoid circular import with force_field.py
+    from .force_field import compute_momentum_terms_step
+
     xc, yc, dx, dy = make_grid(params)
     ny, nx = params.ny, params.nx
 
-    # Initialize with a fully-developed inflow (u constant in x) to avoid a sharp inlet step at t=0
-    # that otherwise causes large divergence spikes in the first few steps.
+    # Initial field: fully developed inflow profile everywhere in x
     prof0 = inflow_profile(yc, params.ly, params.u_in_max, params.inflow_type)
     u = np.broadcast_to(prof0[:, None], (ny, nx + 1)).astype(np.float64).copy()
     v = np.zeros((ny + 1, nx), dtype=np.float64)
@@ -433,7 +498,7 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
     mask_c = params.obstacle_mask.astype(bool)
     sdf = sdf_from_mask(mask_c, dx, dy)
 
-    # Poisson operator with outflow Dirichlet + obstacle masking (Neumann at obstacle)
+    # Poisson operator with outflow Dirichlet + obstacle masking
     A = poisson_matrix_init(nx, ny, dx, dy, mask_c)
 
     A_factor = None
@@ -444,15 +509,22 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
             A_factor = None
 
     stride = max(1, int(params.save_stride))
-    n_save = (params.steps + stride - 1) // stride
+    n_save = (params.steps // stride) + 1
 
     Uc = np.zeros((n_save, ny, nx, 2), dtype=np.float32)
     Pc = np.zeros((n_save, ny, nx), dtype=np.float32)
     Div = np.zeros((n_save, ny, nx), dtype=np.float32) if params.save_div else None
 
-    save_idx = 0
+    # Main training target: 6-channel momentum terms aligned with saved intervals
+    mterms_out = np.zeros((max(0, n_save - 1), ny, nx, 6), dtype=np.float32)
 
-    for t in range(params.steps):
+    # Make the initial state obstacle-aware and divergence-clean before recording
+    apply_inflow_and_wall_bcs(u, v, params, yc)
+    enforce_obstacle_faces(u, v, mask_c)
+    u, v, p = project_velocity(u, v, params, dx, dy, yc, A, A_factor, mask_c)
+
+    # Optional warmup
+    for _ in range(int(params.warmup_steps)):
         u, v, p = simulation_step(
             u,
             v,
@@ -467,7 +539,72 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
             external_force=None,
         )
 
-        if (t % stride) == 0:
+    # Save initial frame
+    save_idx = 0
+    uc, vc = faces_to_centers(u, v)
+    Uc[save_idx, ..., 0] = uc.astype(np.float32)
+    Uc[save_idx, ..., 1] = vc.astype(np.float32)
+    Pc[save_idx] = p.astype(np.float32)
+
+    if params.save_div:
+        d = div_mac(u, v, dx, dy).astype(np.float32)
+        d[mask_c] = 0.0
+        Div[save_idx] = d
+
+    save_idx += 1
+
+    # Accumulate momentum terms across each saved interval so mterms_out aligns with dt_frame
+    mterms_accum = np.zeros((ny, nx, 6), dtype=np.float64)
+    bucket_count = 0
+
+    for t in range(params.steps):
+        u_prev = u.copy()
+        v_prev = v.copy()
+
+        u_new, v_new, p_new = simulation_step(
+            u,
+            v,
+            p,
+            params,
+            dx,
+            dy,
+            yc,
+            A,
+            A_factor,
+            mask_c,
+            external_force=None,
+        )
+
+        uc_prev, vc_prev = faces_to_centers(u_prev, v_prev)
+        uc_next, vc_next = faces_to_centers(u_new, v_new)
+
+        mterms = compute_momentum_terms_step(
+            uc_prev,
+            vc_prev,
+            uc_next,
+            vc_next,
+            p_new,
+            mask_c,
+            dx,
+            dy,
+            dt=float(params.dt),
+            rho=float(params.rho),
+            mu=float(params.mu),
+            obstacle_dilate_iters=1,
+            u_faces=u_prev,
+            v_faces=v_prev,
+            params=params,
+            yc=yc,
+        )
+
+        mterms_accum += mterms
+        bucket_count += 1
+
+        u, v, p = u_new, v_new, p_new
+
+        if ((t + 1) % stride) == 0:
+            mterms_out[save_idx - 1] = (mterms_accum / bucket_count).astype(np.float32)
+
             uc, vc = faces_to_centers(u, v)
             Uc[save_idx, ..., 0] = uc.astype(np.float32)
             Uc[save_idx, ..., 1] = vc.astype(np.float32)
@@ -479,6 +616,17 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
                 Div[save_idx] = d
 
             save_idx += 1
+            mterms_accum.fill(0.0)
+            bucket_count = 0
+
+    if save_idx != n_save:
+        raise RuntimeError(
+            f"Expected to save {n_save} frames, but saved {save_idx}. "
+            "Use steps as a multiple of save_stride for clean datasets."
+        )
+
+    if bucket_count != 0:
+        raise RuntimeError("Internal error: non-empty momentum bucket at end of run.")
 
     # Flux diagnostics at the end
     inflow_flux = float(np.sum(u[:, 0]) * dy)
@@ -490,9 +638,11 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
     x_rel = (xc - cx).astype(np.float32)
     y_rel = (yc - cy).astype(np.float32)
 
-    stride = max(1, int(params.save_stride))
     dt_base = float(params.dt)
     dt_frame = dt_base * stride
+
+    if mterms_out.size > 0 and (not np.isfinite(mterms_out).all()):
+        raise ValueError("solver mterms_out contains NaN/inf")
 
     out: Dict[str, np.ndarray] = {
         "x": x_rel,
@@ -508,11 +658,12 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
         "mu": np.float32(params.mu),
         "u": Uc,
         "p": Pc,
+        "mterms": mterms_out,
         "div": Div,
         "mask": mask_c.astype(np.uint8),
         "sdf": sdf.astype(np.float32),
         "obstacle_center": np.array([cx, cy], dtype=np.float32),
         "flux_end": np.array([inflow_flux, outflow_flux], dtype=np.float64),
     }
-        
+
     return out

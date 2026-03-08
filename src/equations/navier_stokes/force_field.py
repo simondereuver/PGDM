@@ -1,14 +1,34 @@
 # force_field.py
 from __future__ import annotations
+
 from dataclasses import dataclass
 import os
 from typing import Dict
 
 import numpy as np
 
-from .solver import advect_velocity_semilag, faces_to_centers, laplace_u, laplace_v, enforce_obstacle_faces
+from .params import NSParamsMAC
+from .solver import (
+    advect_velocity_semilag,
+    faces_to_centers,
+    laplace_u,
+    laplace_v,
+    enforce_obstacle_faces,
+    grad_phi_to_faces,
+    apply_inflow_and_wall_bcs,
+)
+
+MTERM_CHANNEL_NAMES = (
+    "material_x",
+    "material_y",
+    "gradp_x",
+    "gradp_y",
+    "visc_x",
+    "visc_y",
+)
 
 _NS_FORCE_DEBUG_PRINTED = False
+
 
 @dataclass
 class ForceFieldParams:
@@ -17,6 +37,7 @@ class ForceFieldParams:
     obstacle_dilate_iters: int = 1
     invalid_stencil_iters: int | None = None
     invalid_wall_pad: int = 0
+
 
 def dilate_mask(mask: np.ndarray, iters: int = 2) -> np.ndarray:
     """4-neighborhood binary dilation."""
@@ -30,43 +51,121 @@ def dilate_mask(mask: np.ndarray, iters: int = 2) -> np.ndarray:
         m = grown
     return m
 
+def compute_momentum_terms_step(
+    uc: np.ndarray,
+    vc: np.ndarray,
+    uc_next: np.ndarray,
+    vc_next: np.ndarray,
+    p: np.ndarray,
+    mask_c: np.ndarray,
+    dx: float,
+    dy: float,
+    dt: float,
+    rho: float,
+    mu: float,
+    obstacle_dilate_iters: int = 1,
+    invalid_stencil_iters: int | None = None,
+    invalid_wall_pad: int = 0,
+    u_faces: np.ndarray | None = None,
+    v_faces: np.ndarray | None = None,
+    params: NSParamsMAC | None = None,
+    yc: np.ndarray | None = None,
+) -> np.ndarray:
+    _, _, terms = compute_force_step(
+        uc,
+        vc,
+        uc_next,
+        vc_next,
+        p,
+        mask_c,
+        dx,
+        dy,
+        dt,
+        rho,
+        mu,
+        obstacle_dilate_iters=obstacle_dilate_iters,
+        invalid_stencil_iters=invalid_stencil_iters,
+        invalid_wall_pad=invalid_wall_pad,
+        u_faces=u_faces,
+        v_faces=v_faces,
+        params=params,
+        yc=yc,
+        return_components=True,
+    )
 
-def grad_p_mac_to_centers(
+    material_x = terms["term_dt_x"] + terms["term_adv_x"]
+    material_y = terms["term_dt_y"] + terms["term_adv_y"]
+    gradp_x = terms["term_p_x"]
+    gradp_y = terms["term_p_y"]
+    visc_x = terms["term_visc_x"]
+    visc_y = terms["term_visc_y"]
+
+    out = np.stack(
+        [material_x, material_y, gradp_x, gradp_y, visc_x, visc_y],
+        axis=-1,
+    ).astype(np.float32)
+
+    if not np.isfinite(out).all():
+        raise ValueError("momentum_terms contains NaN/inf")
+    return out
+
+def compute_momentum_terms_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams) -> np.ndarray:
+    required = {"u", "p", "dx", "dy", "dt_frame", "rho", "mu", "mask"}
+    missing = [k for k in required if k not in sim]
+    if missing:
+        raise ValueError(f"sim missing required keys: {missing}")
+
+    U = np.asarray(sim["u"], dtype=np.float64)
+    P = np.asarray(sim["p"], dtype=np.float64)
+    mask_c = np.asarray(sim["mask"], dtype=bool)
+    dx = float(sim["dx"])
+    dy = float(sim["dy"])
+    dt = float(sim["dt_frame"])
+    rho = float(sim["rho"])
+    mu = float(sim["mu"])
+
+    T, ny, nx, _ = U.shape
+    out = np.zeros((T - 1, ny, nx, 6), dtype=np.float32)
+
+    for t in range(T - 1):
+        uc = U[t, ..., 0]
+        vc = U[t, ..., 1]
+        uc_next = U[t + 1, ..., 0]
+        vc_next = U[t + 1, ..., 1]
+        p_curr = P[t + 1]
+
+        out[t] = compute_momentum_terms_step(
+            uc,
+            vc,
+            uc_next,
+            vc_next,
+            p_curr,
+            mask_c,
+            dx,
+            dy,
+            dt,
+            rho,
+            mu,
+            obstacle_dilate_iters=ff.obstacle_dilate_iters,
+            invalid_stencil_iters=ff.invalid_stencil_iters,
+            invalid_wall_pad=ff.invalid_wall_pad,
+        )
+
+    return out
+
+def grad_p_solver_consistent_to_centers(
     p: np.ndarray,
     dx: float,
     dy: float,
     phi_outflow: float = 0.0,
-    outflow_mode: str = "copy",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """MAC-aligned pressure gradient mapped back to centers.
-
-    p: center pressure (ny, nx)
-    returns: dpdx_c, dpdy_c with shape (ny, nx)
     """
-    if p.ndim != 2:
-        raise ValueError("p must have shape (ny, nx)")
-    ny, nx = p.shape
-
-    dpdx_u = np.zeros((ny, nx + 1), dtype=np.float64)
-    dpdy_v = np.zeros((ny + 1, nx), dtype=np.float64)
-
-    dpdx_u[:, 1:nx] = (p[:, 1:] - p[:, :-1]) / dx
-    dpdx_u[:, 0] = 0.0
-    if outflow_mode == "copy":
-        dpdx_u[:, nx] = dpdx_u[:, nx - 1]
-    elif outflow_mode == "neumann0":
-        dpdx_u[:, nx] = 0.0
-    elif outflow_mode == "dirichlet":
-        dpdx_u[:, nx] = (float(phi_outflow) - p[:, nx - 1]) / dx
-    else:
-        raise ValueError("outflow_mode must be one of {'copy', 'neumann0', 'dirichlet'}")
-
-    dpdy_v[1:ny, :] = (p[1:, :] - p[:-1, :]) / dy
-    dpdy_v[0, :] = 0.0
-    dpdy_v[ny, :] = 0.0
-
-    dpdx_c = 0.5 * (dpdx_u[:, :-1] + dpdx_u[:, 1:])
-    dpdy_c = 0.5 * (dpdy_v[:-1, :] + dpdy_v[1:, :])
+    Pressure/phi gradient mapped back to centers using the SAME face-gradient operator
+    as the solver projection step.
+    """
+    gpx, gpy = grad_phi_to_faces(p, dx, dy, phi_outflow=phi_outflow)
+    dpdx_c = 0.5 * (gpx[:, :-1] + gpx[:, 1:])
+    dpdy_c = 0.5 * (gpy[:-1, :] + gpy[1:, :])
     return dpdx_c, dpdy_c
 
 
@@ -87,9 +186,27 @@ def compute_force_step(
     invalid_wall_pad: int = 0,
     u_faces: np.ndarray | None = None,
     v_faces: np.ndarray | None = None,
+    params: NSParamsMAC | None = None,
+    yc: np.ndarray | None = None,
     return_components: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
-    """Compute one center force step (fx, fy) using solver-consistent operators."""
+    """
+    Recover the solver-consistent external/body force for ONE transition.
+
+    Discrete step in solver:
+        u_adv  = Advect(u^n)
+        u_star = u_adv + dt * (nu * Lap(u_adv) + f/rho)
+        u^{n+1} = Projection(u_star; p^{n+1})
+
+    Rearranged:
+        f = rho * (u^{n+1} - u_adv) / dt + grad(p^{n+1}) - mu * Lap(u_adv)
+
+    Notes:
+    - `p` must be the CURRENT-step projection scalar, i.e. the one associated with
+      the transition from (uc,vc) -> (uc_next,vc_next). In your solver that is `p_new`.
+    - If `params` and `yc` are provided, post-advection BCs are re-applied exactly like
+      in the solver before the viscous term is evaluated.
+    """
     if dt <= 0.0:
         raise ValueError("dt must be positive")
 
@@ -106,12 +223,15 @@ def compute_force_step(
     if mask_c.shape != (ny, nx):
         raise ValueError("mask_c must have shape (ny, nx)")
 
+    # Recover face velocities for the PREVIOUS state
     if u_faces is None or v_faces is None:
         u_faces_loc = np.zeros((ny, nx + 1), dtype=np.float64)
         v_faces_loc = np.zeros((ny + 1, nx), dtype=np.float64)
+
         u_faces_loc[:, 1:-1] = 0.5 * (uc[:, :-1] + uc[:, 1:])
         u_faces_loc[:, 0] = uc[:, 0]
         u_faces_loc[:, -1] = uc[:, -1]
+
         v_faces_loc[1:-1, :] = 0.5 * (vc[:-1, :] + vc[1:, :])
         v_faces_loc[0, :] = vc[0, :]
         v_faces_loc[-1, :] = vc[-1, :]
@@ -125,16 +245,33 @@ def compute_force_step(
 
     enforce_obstacle_faces(u_faces_loc, v_faces_loc, mask_c)
 
+    # Reproduce the solver advection stage
     u_adv_faces, v_adv_faces = advect_velocity_semilag(u_faces_loc, v_faces_loc, dx, dy, dt, mask_c=mask_c)
+
+    # If we have the original solver params, re-apply BCs exactly like simulation_step()
+    if params is not None:
+        if yc is None:
+            raise ValueError("yc must be provided when params is provided")
+        apply_inflow_and_wall_bcs(u_adv_faces, v_adv_faces, params, np.asarray(yc, dtype=np.float64))
+
+    enforce_obstacle_faces(u_adv_faces, v_adv_faces, mask_c)
+
     uc_adv, vc_adv = faces_to_centers(u_adv_faces, v_adv_faces)
 
+    # Decompose rho * (u_next - u_adv) / dt as time-like + advective parts
+    du_dt = (uc_next - uc) / dt
+    dv_dt = (vc_next - vc) / dt
     adv_u = (uc - uc_adv) / dt
     adv_v = (vc - vc_adv) / dt
 
-    du_dt = (uc_next - uc) / dt
-    dv_dt = (vc_next - vc) / dt
+    # IMPORTANT: use the SAME gradient operator as the solver projection
+    dpdx, dpdy = grad_p_solver_consistent_to_centers(p, dx, dy, phi_outflow=0.0)
 
-    dpdx, dpdy = grad_p_mac_to_centers(p, dx, dy, phi_outflow=0.0, outflow_mode="copy")
+    # IMPORTANT: viscous term must be evaluated on the ADVECTED state, matching the solver
+    lap_u_faces = laplace_u(u_adv_faces, dx, dy)
+    lap_v_faces = laplace_v(v_adv_faces, dx, dy)
+    lap_uc = 0.5 * (lap_u_faces[:, :-1] + lap_u_faces[:, 1:])
+    lap_vc = 0.5 * (lap_v_faces[:-1, :] + lap_v_faces[1:, :])
 
     global _NS_FORCE_DEBUG_PRINTED
     debug_force = os.environ.get("NS_FORCE_DEBUG", "0") == "1"
@@ -168,11 +305,6 @@ def compute_force_step(
             f"interior p99={_p(interior_vals, 99.0):.3e} p99.9={_p(interior_vals, 99.9):.3e}"
         )
         _NS_FORCE_DEBUG_PRINTED = True
-
-    lap_u_faces = laplace_u(u_faces_loc, dx, dy)
-    lap_v_faces = laplace_v(v_faces_loc, dx, dy)
-    lap_uc = 0.5 * (lap_u_faces[:, :-1] + lap_u_faces[:, 1:])
-    lap_vc = 0.5 * (lap_v_faces[:-1, :] + lap_v_faces[1:, :])
 
     term_dt_x = rho * du_dt
     term_dt_y = rho * dv_dt
@@ -217,14 +349,23 @@ def compute_force_step(
     fx[~valid] = 0.0
     fy[~valid] = 0.0
 
-    term_dt_x = term_dt_x.copy(); term_dt_x[~valid] = 0.0
-    term_dt_y = term_dt_y.copy(); term_dt_y[~valid] = 0.0
-    term_adv_x = term_adv_x.copy(); term_adv_x[~valid] = 0.0
-    term_adv_y = term_adv_y.copy(); term_adv_y[~valid] = 0.0
-    term_p_x = term_p_x.copy(); term_p_x[~valid] = 0.0
-    term_p_y = term_p_y.copy(); term_p_y[~valid] = 0.0
-    term_visc_x = term_visc_x.copy(); term_visc_x[~valid] = 0.0
-    term_visc_y = term_visc_y.copy(); term_visc_y[~valid] = 0.0
+    term_dt_x = term_dt_x.copy()
+    term_dt_y = term_dt_y.copy()
+    term_adv_x = term_adv_x.copy()
+    term_adv_y = term_adv_y.copy()
+    term_p_x = term_p_x.copy()
+    term_p_y = term_p_y.copy()
+    term_visc_x = term_visc_x.copy()
+    term_visc_y = term_visc_y.copy()
+
+    term_dt_x[~valid] = 0.0
+    term_dt_y[~valid] = 0.0
+    term_adv_x[~valid] = 0.0
+    term_adv_y[~valid] = 0.0
+    term_p_x[~valid] = 0.0
+    term_p_y[~valid] = 0.0
+    term_visc_x[~valid] = 0.0
+    term_visc_y[~valid] = 0.0
 
     if not np.isfinite(fx).all() or not np.isfinite(fy).all():
         raise ValueError("solver_consistent force field contains NaN/inf")
@@ -240,12 +381,22 @@ def compute_force_step(
             "term_visc_x": term_visc_x,
             "term_visc_y": term_visc_y,
             "valid_mask": valid,
+            "uc_adv": uc_adv,
+            "vc_adv": vc_adv,
         }
         return fx, fy, terms
 
     return fx, fy
 
+
 def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams, *, debug: bool = False) -> np.ndarray:
+    """
+    Fallback/debug recovery from saved frames only.
+
+    This is exact only when the saved frames correspond to consecutive solver steps
+    (e.g. save_stride == 1), or when you explicitly interpret the result as a coarse
+    interval residual. The preferred path is the solver-generated sim['force'].
+    """
     required = {"u", "p", "dx", "dy", "dt_frame", "rho", "mu", "mask"}
     missing = [k for k in required if k not in sim]
     if missing:
@@ -291,20 +442,22 @@ def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams, *, deb
 
     out = np.zeros((T - 1, ny, nx, 2), dtype=np.float32)
 
-    # loop frames, compute force at centers for t=0..T-2
     for t in range(T - 1):
         uc = U[t, ..., 0]
         vc = U[t, ..., 1]
         uc_next = U[t + 1, ..., 0]
         vc_next = U[t + 1, ..., 1]
-        p = P[t]
+
+        # Use p at the END of the interval, because that is the projection scalar
+        # associated with the transition into frame t+1.
+        p_curr = P[t + 1]
 
         fx, fy = compute_force_step(
             uc,
             vc,
             uc_next,
             vc_next,
-            p,
+            p_curr,
             mask_c,
             dx,
             dy,
@@ -352,4 +505,3 @@ def compute_force_field(sim: Dict[str, np.ndarray], ff: ForceFieldParams, *, deb
         out[t, ..., 1] = fy.astype(np.float32)
 
     return out
-    

@@ -106,7 +106,6 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
       maps: (Cc,H,W) torch
       vec:  (D,) torch
     """
-    # maps
     mask_t = torch.from_numpy(mask.astype(np.float32))  # (1,H,W)
 
     sdf_np = sdf.astype(np.float32)
@@ -115,6 +114,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     lx = float(params.get("lx", 4.0))
     ly = float(params.get("ly", 1.0))
     obstacle_kind = str(params.get("obstacle_kind", "circle"))
+
     if obstacle_kind == "circle":
         radius = float(params.get("obstacle_radius", 0.12))
         sdf_scale = max(2.0 * radius, 1e-12)
@@ -123,58 +123,48 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
         sdf_scale = max(chord, 1e-12)
     else:
         sdf_scale = max(min(lx, ly), 1e-12)
-    sdf_t = torch.from_numpy(np.clip(sdf_np / sdf_scale, -1.0, 1.0))  # (1,H,W)
 
-    # inflow profile map
+    sdf_t = torch.from_numpy(np.clip(sdf_np / sdf_scale, -1.0, 1.0))
+
     inflow_type = str(params.get("inflow_type", "poiseuille"))
     u_in_max = float(params.get("u_in_max", 1.0))
+
     dy = ly / float(H)
     y = (torch.arange(H, dtype=torch.float32) + 0.5) * float(dy)
     y = y.view(H, 1)
+
     if inflow_type == "uniform":
         prof = torch.full((H, 1), u_in_max, dtype=torch.float32)
     else:
         prof = (4.0 * u_in_max * y * (float(ly) - y) / (float(ly) * float(ly) + 1e-12)).float()
+
     inflow_map = prof.repeat(1, W).unsqueeze(0)  # (1,H,W)
 
-    # obstacle-centric x/y maps (normalized)
     cx = float(params.get("obstacle_cx", 1.0))
     cy = float(params.get("obstacle_cy", 0.5))
     dx = lx / float(W)
+
     xs = (torch.arange(W, dtype=torch.float32) + 0.5) * float(dx)
     ys = (torch.arange(H, dtype=torch.float32) + 0.5) * float(dy)
-    Y, X = torch.meshgrid(ys, xs, indexing="ij")  # (H,W) each
-    x_rel = ((X - cx) / (lx + 1e-12)).unsqueeze(0)  # (1,H,W)
-    y_rel = ((Y - cy) / (ly + 1e-12)).unsqueeze(0)  # (1,H,W)
+    Y, X = torch.meshgrid(ys, xs, indexing="ij")
+
+    x_rel = ((X - cx) / (lx + 1e-12)).unsqueeze(0)
+    y_rel = ((Y - cy) / (ly + 1e-12)).unsqueeze(0)
 
     maps = torch.cat([mask_t, sdf_t, inflow_map, x_rel, y_rel], dim=0).float()
 
-    # vec
-    Re = params.get("Re", None)
-    mu = float(params.get("mu", 1e-3))
-
-    if Re is not None:
-        Re = float(Re)
-        Re_norm = float(np.clip((Re - 50.0) / (300.0 - 50.0 + 1e-12), 0.0, 1.0))
-        mu_norm = 0.0
-    else:
-        Re_norm = 0.0
-        mu_norm = float(np.clip((mu - 1e-4) / (1e-2 - 1e-4 + 1e-12), 0.0, 1.0))
-
-    dt_frame = float(params.get("dt_frame", 0.25))
-    dt_norm = float(np.clip(dt_frame / 0.5, 0.0, 1.0))
-    u_in_norm = float(np.clip(u_in_max / 2.0, 0.0, 1.0))
-
-    is_circle = 1.0 if obstacle_kind == "circle" else 0.0
+    Re = float(params.get("Re", 150.0))
     radius = float(params.get("obstacle_radius", 0.12))
-    radius_norm = float(np.clip((radius - 0.08) / (0.18 - 0.08 + 1e-12), 0.0, 1.0))
-    aoa = float(params.get("obstacle_aoa_deg", 0.0))
-    aoa_norm = float(np.clip((aoa + 20.0) / 40.0, 0.0, 1.0))
+
+    Re_norm = float(np.clip((Re - 50.0) / (300.0 - 50.0 + 1e-12), 0.0, 1.0))
+    u_in_norm = float(np.clip(u_in_max / 2.0, 0.0, 1.0))
+    radius_norm = float(np.clip((radius - 0.06) / (0.12 - 0.06 + 1e-12), 0.0, 1.0))
 
     vec = torch.tensor(
-        [Re_norm, mu_norm, u_in_norm, dt_norm, is_circle, radius_norm, aoa_norm],
+        [Re_norm, u_in_norm, radius_norm],
         dtype=torch.float32
     )
+
     return {"maps": maps, "vec": vec}
 
 
@@ -413,7 +403,7 @@ def load_or_generate_ns_data(
     T: int,
     H: int,
     W: int,
-    cache_name: str = "ns_force_v1",
+    cache_name: str = "ns_mterms6_v1",
     store_uvp: bool = False,
     generation_chunk_size: int = 8,
     seed: int = 0,
@@ -428,7 +418,7 @@ def load_or_generate_ns_data(
 ):
     """
     Cache format:
-      raw_x.npy:    (B,T,C,H,W) float32  (C=2 force)
+      raw_x.npy:    (B,T,C,H,W) float32  (C=6 momentum terms)
       raw_mask.npy: (B,1,H,W)   uint8
       raw_sdf.npy:  (B,1,H,W)   float32
       params_list.pkl
@@ -454,10 +444,14 @@ def load_or_generate_ns_data(
         raw_sdf = np.load(sdf_path, mmap_mode="r")
         with open(params_path, "rb") as f:
             params_list = pickle.load(f)
+
+        if raw_x.shape != (B, T, 6, H, W):
+            raise ValueError(f"Cached raw_x has wrong shape: {raw_x.shape}, expected {(B, T, 6, H, W)}")
+
         return raw_x, raw_mask, raw_sdf, params_list
 
     # allocate memmaps
-    C = 2  # force field channels
+    C = 6  # momentum terms channels
     raw_x_mm = np.lib.format.open_memmap(x_path, mode="w+", dtype=np.float32, shape=(B, T, C, H, W))
     raw_mask_mm = np.lib.format.open_memmap(mask_path, mode="w+", dtype=np.uint8, shape=(B, 1, H, W))
     raw_sdf_mm = np.lib.format.open_memmap(sdf_path, mode="w+", dtype=np.float32, shape=(B, 1, H, W))
