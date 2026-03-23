@@ -59,7 +59,6 @@ def estimate_latent_norm_stats(
             break
 
         used += 1
-
         z = encode_fn(batch)
         if not torch.is_tensor(z):
             raise TypeError("encode_fn(batch) must return a tensor")

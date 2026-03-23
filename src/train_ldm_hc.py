@@ -13,9 +13,9 @@ from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
 from src.diffusion.edm_precond import EDMPrecond
-from src.diffusion.diffusion import training_loop, ScheduleLogLinear
+from src.diffusion.diffusion import training_loop_hc, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
-from src.diffusion.physics_loss.hc_loss import hc_physics_loss, physics_loss
+from src.diffusion.physics_loss.hc_loss import make_hc_physics_loss
 from src.diffusion.diffusion_interface import LossConfig
 from src.training_analytics.cond_probe import (
     compute_cond_sensitivity_metrics_sigma_binned,
@@ -144,17 +144,18 @@ def main():
     COND_PROBE_BATCH_CAP = 32
 
     epochs = 150
-
-    raw_flux, params_list = load_or_generate_heat_flux(
+    save_every=1
+    raw_flux, raw_T, params_list = load_or_generate_heat_flux(
         H=H, W=W, T=T, B=B,
-        include_T=False,  # physics-off mode
-        save_every=128,
+        include_T=True,  # physics-off mode
+        save_every=1,
         seed=0,
     )
 
     # Optional subset
     raw_flux = raw_flux[:train_B]
     params_list = params_list[:train_B]
+    raw_T = raw_T[:train_B]
 
     # Persistent split file
     split_path = os.path.join(
@@ -174,7 +175,7 @@ def main():
     print(f"[Split] path={split_path}")
 
     # Load VAE + scaler meta (MUST match VAE training)
-    vae_ckpt = "checkpoints/vae/20260302-122225/vae_last.pt"
+    vae_ckpt = "checkpoints/vae/20260310-213712/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
 
@@ -207,20 +208,20 @@ def main():
             pass
 
     # Build VAE
-    vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
+    vae = VAE3D(latent_dim=64, in_ch=4, out_ch=4, base_ch=32, num_downsamples=2).to(device)
     vae.load_state_dict(ckpt["state_dict"])
     vae.eval()
     for p in vae.parameters():
         p.requires_grad_(False)
 
     # Dataset + split loaders
-    batch_size = 16
+    batch_size = 8
     num_workers = 0 if os.name == "nt" else 8 # windows = 0, else 8 for linux
 
     #LDMDataset applies scaler.forward_np() (asinh/linear/std)
     base_ds = LDMDataset(
         raw_flux=raw_flux,
-        raw_T=None,
+        raw_T=raw_T,
         params_list=params_list,
         scaler=scaler,
         T=T,
@@ -237,7 +238,7 @@ def main():
     )
 
     def _encode_latents(batch):
-        x0_flux_trans, _cond = batch
+        x0_flux_trans, raw_T, _cond = batch
         x0_flux_trans = x0_flux_trans.to(device, non_blocking=True)
         mu, _ = vae.encoder(x0_flux_trans)
         return mu.float()
@@ -314,7 +315,7 @@ def main():
 
     # Preprocess: encode x0 -> latent z (on the fly) + normalize
     def preprocess_batch(batch, device_):
-        x0_flux_trans, cond = batch
+        x0_flux_trans, cond, raw_T = batch
 
         x0_flux_trans = x0_flux_trans.to(device_, non_blocking=True)
         cond = {k: v.to(device_, non_blocking=True) for k, v in cond.items()}
@@ -334,7 +335,7 @@ def main():
         # Logging: normalized latent std
         LATENT_STATS["z_std_n"] = float(z.std().detach().cpu())
 
-        return z, cond
+        return z, cond, raw_T
 
     # Training setup
     accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=2)
@@ -342,7 +343,18 @@ def main():
     dt_saved = float(params_list[0].get("dt_saved", 1.0))
     print("[INFO] dt_saved =", dt_saved)
 
-    physics_fn = physics_loss
+    physics_fn = make_hc_physics_loss(
+    flux_scale=flux_scale,
+    #flux_transform_mode="asinh",   # e.g. "asinh"
+    #flux_scaler_eps=1e-12,
+    dx=1.0,
+    dt_saved=dt_saved,                         # from your data generation
+    save_every=save_every,                     # from your data generation
+    w_pde=0.0,                                # set 0 if save_every > 1
+    w_fourier=1.0,
+    w_bc=1e-2,
+    w_smooth=0.0,
+    )
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
     physics_name = "none"
 
@@ -372,7 +384,7 @@ def main():
     #loss_cfg.w_physics = 0.0
     writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
     # Training loop
-    loop = training_loop(
+    loop = training_loop_hc(
         loader=train_dl,
         model=model,
         vae=vae,
@@ -385,7 +397,8 @@ def main():
         physics_loss_fn=physics_fn,
         channel_norm=USE_PER_CHANNEL_NORM,
         latent_mean_c=latent_mean_c_t,
-        latent_std_c=latent_std_c_t
+        latent_std_c=latent_std_c_t,
+        x0_aux_weight = 0.5
     )
 
     try:

@@ -155,14 +155,14 @@ def build_cond_from_params(params: dict, T: int, H: int, W: int, debug_cond: boo
         print("  vec:", vec.tolist())
 
     return {
-        "maps": maps,              # (C,H,W)
-        "vec": vec,                # (D,)
-        # optional legacy keys if you still want them:
-        "k": k_map.unsqueeze(0),    # (1,H,W)
-        "orig_k":k.unsqueeze(0),
-        "blob": blob.unsqueeze(0),  # (1,H,W)
-        "spower": torch.tensor([spower_norm], dtype=torch.float32),  # (1,)
-        "orig_spower": torch.tensor([spower], dtype=torch.float32),  # (1,)
+        "maps": maps,
+        "vec": vec,
+        "k": k_map.unsqueeze(0),
+        "orig_k": k.unsqueeze(0),
+        "blob": blob.unsqueeze(0),
+        "blob_norm": blob_norm.unsqueeze(0),   # add this
+        "spower": torch.tensor([spower_norm], dtype=torch.float32),
+        "orig_spower": torch.tensor([spower], dtype=torch.float32),
     }
 
 class VAEDataset(Dataset):
@@ -251,7 +251,7 @@ def load_or_generate_heat_flux(
     B: int,
     data_root: str = "data/heat_conduction",
     include_T: bool = False,
-    save_every: int = 4,   # make explicit so cache is consistent if you change it later
+    save_every: int = 128,   # make explicit so cache is consistent if you change it later
     seed: int = 0,
     generation_chunk_size: int = 32,
 ):
@@ -284,7 +284,7 @@ def load_or_generate_heat_flux(
         flux_path,
         mode="w+",
         dtype=np.float32,
-        shape=(B, T, 2, H, W),
+        shape=(B, T, 4, H, W),
     )
     T_mm = None
     if include_T:
@@ -354,8 +354,9 @@ def collate_fn_ldm_T(batch):
     blob_b = torch.stack([c["blob"] for c in conds], dim=0)       # (B,1,H,W)
     sp_b   = torch.stack([c["spower"] for c in conds], dim=0)     # (B,1)
     o_sp_b   = torch.stack([c["orig_spower"] for c in conds], dim=0)     # (B,1)
+    blob_norm_b = torch.stack([c["blob_norm"] for c in conds], dim=0)
 
-    cond_b = {"maps": maps_b, "vec": vec_b, "k": k_b, "blob": blob_b, "spower": sp_b,"orig_k": o_k_b, "orig_spower": o_sp_b}
+    cond_b = {"maps": maps_b, "vec": vec_b, "k": k_b, "blob": blob_b, "blob_norm": blob_norm_b, "spower": sp_b,"orig_k": o_k_b, "orig_spower": o_sp_b}
 
     if has_T:
         return x0_b, cond_b, T_b

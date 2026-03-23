@@ -1,7 +1,6 @@
 import torch
 import numpy as np
 
-import numpy as np
 
 def compute_div_q(q, dx=1):
     """
@@ -36,7 +35,6 @@ def compute_div_q(q, dx=1):
     div_q[:, -1] = div_q[:, -2]
 
     return div_q
-    import numpy as np
 
 def calc_T(T, S, q, dt, rho_c=1.0):
     """
@@ -61,3 +59,6 @@ def calc_T(T, S, q, dt, rho_c=1.0):
         Updated temperature field
     """
     return T + dt * (S - compute_div_q(q)) / rho_c
+
+if __name__ == "__main__":
+    

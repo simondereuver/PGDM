@@ -68,14 +68,17 @@ class ScheduleLogLinear(Schedule):
 def generate_train_sample(batch, schedule: Schedule):
     if isinstance(batch, (tuple, list)) and len(batch) == 2:
         x0, cond = batch
+    elif isinstance(batch, (tuple, list)) and len(batch) == 3:
+        x0, cond, raw_T = batch
+        sigma = schedule.sample_batch(x0)
+        eps = torch.randn_like(x0)
+        return x0, sigma, eps, cond, raw_T
     else:
         x0, cond = batch, None
 
     sigma = schedule.sample_batch(x0)  # (B,)
     eps = torch.randn_like(x0)
     return x0, sigma, eps, cond
-
-
 
 def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
     if per_channel:
@@ -93,9 +96,13 @@ def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
 
         return norm, unnorm, "per_channel"
 # Model methods
-def training_loop(loader, model, vae, schedule, accelerator=None, epochs=10000, lr=1e-3,
+def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
-                  debug_shapes: bool = False, channel_norm:bool = True, latent_mean_c:float = 0.1, latent_std_c:float = 0.1
+                  channel_norm=None,
+                  latent_mean_c=None,
+                  latent_std_c=None,
+                  x0_aux_weight: float = 0.0,
+                  debug_shapes: bool = False,
                   ):
     """
     Training loop generator for diffusion models.
@@ -109,10 +116,9 @@ def training_loop(loader, model, vae, schedule, accelerator=None, epochs=10000, 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
     norm_lat, unnorm_lat, norm_mode = make_latent_norm_fns(channel_norm,latent_mean_c, latent_std_c, accelerator.device)
+
     global_step = 0
     printed_debug_shapes = False
-    for p in vae.decoder.parameters():
-        p.requires_grad = False
     for epoch in (pbar := tqdm(range(epochs), desc="Training DM model")):
         for batch in loader:
             if preprocess_batch is not None:
@@ -121,7 +127,7 @@ def training_loop(loader, model, vae, schedule, accelerator=None, epochs=10000, 
 
             with accelerator.accumulate(model):
                 optimizer.zero_grad(set_to_none=True)
-                x0, sigma_vec, eps, cond = generate_train_sample(batch, schedule)
+                x0, sigma_vec, eps, cond, raw_T = generate_train_sample(batch, schedule)
 
                 # broadcast sigma to x shape
                 sigma_b = sigma_vec
@@ -144,23 +150,27 @@ def training_loop(loader, model, vae, schedule, accelerator=None, epochs=10000, 
 
                 # per-sample noise loss
                 mse_eps = (eps_hat - eps).pow(2).flatten(1).mean(dim=1)  # (B,)
-
                 data_loss = mse_eps.mean()
 
+                # x0 auxiliary loss (OLD BEHAVIOR)
                 x0_hat = xt - sigma_b * eps_hat
-
-                # physics (if enabled)
-                loss_cfg.w_physics = 1
+                mse_x0 = (x0_hat - x0).pow(2).flatten(1).mean(dim=1)  # (B,)
+                x0_aux = mse_x0.mean()
+                
+                loss_cfg.w_physics = epoch/(epochs-100)
                 if physics_loss_fn is not None and loss_cfg.w_physics > 0:
-                    x0_hat_scaled = unnorm_lat(x0_hat)
-                    B, T = cond["orig_spower"].shape[0], cond["orig_spower"].shape[1]
                     vae.eval()
-                    decoded_x0_hat = vae.decoder(x0_hat_scaled)
-                    phys_loss = physics_loss_fn(decoded_x0_hat, cond["k"], cond["blob"] * cond["spower"].view(B, T,1,1,1))
+                    x0_hat_lat = unnorm_lat(x0_hat)
+                    decoded_x0_hat = vae.decoder(x0_hat_lat)   # keep graph
+                    phys_loss = physics_loss_fn(decoded_x0_hat, cond, raw_T)
                 else:
                     phys_loss = x0.new_zeros(())
 
-                loss = loss_cfg.w_data * data_loss + loss_cfg.w_physics * phys_loss
+                loss = (
+                    loss_cfg.w_data * data_loss
+                    + x0_aux_weight * x0_aux
+                    + loss_cfg.w_physics * phys_loss
+                )
             
                 accelerator.backward(loss)
                 optimizer.step()
@@ -180,6 +190,7 @@ def training_loop(loader, model, vae, schedule, accelerator=None, epochs=10000, 
                 cond=cond,
                 batch=batch,
                 global_step=global_step,
+                x0_aux=x0_aux,
             )
 
 @torch.no_grad()
