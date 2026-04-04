@@ -6,7 +6,7 @@ import pickle
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset  # <- add Subset
 
 from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, collate_fn_ldm_T
 from src.data.scaling import FluxScaler
@@ -145,7 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dm_ckpt", type=str, required=True)
     ap.add_argument("--out_dir", type=str, required=True)
-    ap.add_argument("--B", type=int, default=4096)
+    ap.add_argument("--B", type=int, default=4096)   # kept for CLI compatibility
     ap.add_argument("--batch_size", type=int, default=1)
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--rho", type=float, default=7.0)
@@ -180,31 +180,61 @@ def main():
     W = int(dm_ckpt["W"])
     T = int(dm_ckpt["T"])
 
-    B_data = min(int(args.B), int(dm_ckpt["split"]["n"]))
     save_every = 1
+
+    # -----------------------------
+    # Load the exact split used by DM training
+    # -----------------------------
+    split_path = str(dm_ckpt["split"]["path"])
+    if not os.path.exists(split_path):
+        raise FileNotFoundError(f"Missing split file referenced by DM ckpt: {split_path}")
+
+    zsplit = np.load(split_path)
+    split_source = {
+        "train": np.asarray(zsplit["train"], dtype=np.int64),
+        "val":   np.asarray(zsplit["val"], dtype=np.int64),
+        "test":  np.asarray(zsplit["test"], dtype=np.int64),
+    }
+
+    # IMPORTANT:
+    # regenerate the full source dataset referenced by the DM split file,
+    # not a truncated B, otherwise split membership can drift/misalign.
+    B_source = int(dm_ckpt["split"]["n"])
+    if int(args.B) != B_source:
+        print(
+            f"[warn] Ignoring --B={args.B}; using full DM source size B={B_source} "
+            f"so cached splits exactly match the DM training split."
+        )
 
     raw_flux, raw_T, params_list = load_or_generate_heat_flux(
         H=H,
         W=W,
         T=T,
-        B=B_data,
+        B=B_source,
         include_T=True,
         save_every=save_every,
-        seed=0,
+        seed=0,  # must match training script
     )
 
     base_ds = LDMDataset(
-        raw_flux=raw_flux[:B_data],
-        raw_T=raw_T[:B_data],
-        params_list=params_list[:B_data],
+        raw_flux=raw_flux[:B_source],
+        raw_T=raw_T[:B_source],
+        params_list=params_list[:B_source],
         scaler=scaler,
         T=T,
         H=H,
         W=W,
     )
 
+    # Cache in train -> val -> test order using the exact saved split indices
+    ordered_source_idx = np.concatenate(
+        [split_source["train"], split_source["val"], split_source["test"]], axis=0
+    )
+
+    cache_ds = Subset(base_ds, ordered_source_idx.tolist())
+
     dl = DataLoader(
-        base_ds,
+        cache_ds,
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
@@ -214,7 +244,35 @@ def main():
         collate_fn=collate_fn_ldm_T,
     )
 
+    # Local split indices into the cached arrays
+    n_train = len(split_source["train"])
+    n_val = len(split_source["val"])
+    n_test = len(split_source["test"])
+    B_data = n_train + n_val + n_test
+
+    split_local = {
+        "train": np.arange(0, n_train, dtype=np.int64),
+        "val":   np.arange(n_train, n_train + n_val, dtype=np.int64),
+        "test":  np.arange(n_train + n_val, B_data, dtype=np.int64),
+    }
+
     os.makedirs(args.out_dir, exist_ok=True)
+
+    # Save local split indices for the cached arrays
+    np.savez(
+        os.path.join(args.out_dir, "splits.npz"),
+        train=split_local["train"],
+        val=split_local["val"],
+        test=split_local["test"],
+    )
+
+    # Save original source indices too, for traceability/debugging
+    np.savez(
+        os.path.join(args.out_dir, "source_indices.npz"),
+        train=split_source["train"],
+        val=split_source["val"],
+        test=split_source["test"],
+    )
 
     flux_pred_mm = np.lib.format.open_memmap(
         os.path.join(args.out_dir, "flux_pred_phys.npy"),
@@ -271,17 +329,6 @@ def main():
         steps=int(args.steps),
         rho=float(args.rho),
         device=device,
-    )
-
-    split_path = str(dm_ckpt["split"]["path"])
-    if not os.path.exists(split_path):
-        raise FileNotFoundError(f"Missing split file referenced by DM ckpt: {split_path}")
-    zsplit = np.load(split_path)
-    np.savez(
-        os.path.join(args.out_dir, "splits.npz"),
-        train=zsplit["train"],
-        val=zsplit["val"],
-        test=zsplit["test"],
     )
 
     cursor = 0
@@ -346,6 +393,7 @@ def main():
         pickle.dump(
             {
                 "B": B_data,
+                "B_source": B_source,
                 "H": H,
                 "W": W,
                 "T": T,
@@ -356,12 +404,13 @@ def main():
                 "scaler_meta": scaler_meta,
                 "save_every": save_every,
                 "dt_saved": float(params_list[0].get("dt_saved", 1.0)),
+                "split_path": split_path,
+                "cache_order": ["train", "val", "test"],
             },
             f,
         )
 
     print("[done] cache written to", args.out_dir)
-
 
 if __name__ == "__main__":
     main()

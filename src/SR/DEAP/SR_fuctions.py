@@ -1,253 +1,428 @@
-import numpy as np
+from __future__ import annotations
+
+import math
 import operator
 import random
-from deap import base, creator, tools, gp, algorithms
-def learn_energy_balance_gp(
+from functools import partial
+
+import numpy as np
+from deap import algorithms, base, creator, gp, tools
+
+
+# -----------------------------------------------------------------------------
+# Small helpers
+# -----------------------------------------------------------------------------
+
+def _as_time_seq(x: np.ndarray, name: str) -> np.ndarray:
+    """
+    Accept:
+      - (H, W)
+      - (T, H, W)
+
+    Return:
+      - (T, H, W)
+    """
+    x = np.asarray(x, dtype=np.float32)
+
+    if x.ndim == 2:
+        return x[None, ...]
+    if x.ndim == 3:
+        return x
+
+    raise ValueError(f"{name} must be (H,W) or (T,H,W), got shape={x.shape}")
+
+
+def _crop2d(x: np.ndarray, crop: int) -> np.ndarray:
+    if crop <= 0:
+        return x
+    if x.shape[0] <= 2 * crop or x.shape[1] <= 2 * crop:
+        raise ValueError(f"crop={crop} too large for array shape {x.shape}")
+    return x[crop:-crop, crop:-crop]
+
+
+def _pretty_expr(expr: str) -> str:
+    expr = str(expr)
+    expr = expr.replace("ARG0", "dTdx")
+    expr = expr.replace("ARG1", "dTdy")
+    expr = expr.replace("ARG2", "k")
+    return expr
+
+
+def build_sr_rows(
+    T,
+    k,
     qx,
     qy,
-    dTdt,
-    source,
-    dx,
-    pop_size=400,
-    ngen=50,
+    dx: float = 1.0,
+    crop: int = 2,
 ):
     """
-    Discovers the PDE:
-        div(q) = -rho*c*dTdt + source
+    Build regression rows from one frame or many frames.
 
-    via symbolic regression using DEAP.
+    Inputs
+    ------
+    T, qx, qy:
+      - (H, W), or
+      - (T, H, W)
 
-    Parameters
-    ----------
-    qx, qy : ndarray (H, W)
-        Heat flux components
-    dTdt : ndarray (H, W)
-        Time derivative of temperature
-    source : ndarray (H, W)
-        Source term s(x,t)
-    dx : float
-        Spatial grid spacing
+    k:
+      - (H, W)
+
+    Features
+    --------
+    X[:, 0] = dTdx
+    X[:, 1] = dTdy
+    X[:, 2] = k
+
+    Targets
+    -------
+    qx target and qy target are returned separately.
+
+    Returns
+    -------
+    Xx, yx, Xy, yy
     """
+    T_seq = _as_time_seq(T, "T")
+    qx_seq = _as_time_seq(qx, "qx")
+    qy_seq = _as_time_seq(qy, "qy")
+    k = np.asarray(k, dtype=np.float32)
 
-    # -----------------------------------
-    # Compute divergence of q
-    # -----------------------------------
-    div_q = (
-        np.gradient(qx, dx, axis=1) +
-        np.gradient(qy, dx, axis=0)
-    )
+    if T_seq.shape != qx_seq.shape or T_seq.shape != qy_seq.shape:
+        raise ValueError(
+            f"Shape mismatch: T={T_seq.shape}, qx={qx_seq.shape}, qy={qy_seq.shape}"
+        )
 
-    # Flatten data
-    div_q_f = div_q.ravel()
-    dTdt_f = dTdt.ravel()
-    s_f = source.ravel()
+    if k.shape != T_seq.shape[-2:]:
+        raise ValueError(
+            f"k shape {k.shape} incompatible with field shape {T_seq.shape[-2:]}"
+        )
 
-    X = np.column_stack([div_q_f, dTdt_f, s_f])
+    Xx_all, yx_all = [], []
+    Xy_all, yy_all = [], []
 
-    # -----------------------------------
-    # GP setup
-    # -----------------------------------
+    k_c = _crop2d(k, crop)
+
+    for t in range(T_seq.shape[0]):
+        Ti = T_seq[t]
+        qxi = qx_seq[t]
+        qyi = qy_seq[t]
+
+        dTdy, dTdx = np.gradient(Ti, dx, dx, edge_order=2)
+
+        dTdx_c = _crop2d(dTdx, crop)
+        dTdy_c = _crop2d(dTdy, crop)
+        qx_c = _crop2d(qxi, crop)
+        qy_c = _crop2d(qyi, crop)
+
+        X = np.column_stack([
+            dTdx_c.ravel(),
+            dTdy_c.ravel(),
+            k_c.ravel(),
+        ])
+
+        yx = qx_c.ravel()
+        yy = qy_c.ravel()
+
+        mask_x = np.isfinite(X).all(axis=1) & np.isfinite(yx)
+        mask_y = np.isfinite(X).all(axis=1) & np.isfinite(yy)
+
+        Xx_all.append(X[mask_x])
+        yx_all.append(yx[mask_x])
+
+        Xy_all.append(X[mask_y])
+        yy_all.append(yy[mask_y])
+
+    Xx = np.concatenate(Xx_all, axis=0)
+    yx = np.concatenate(yx_all, axis=0)
+    Xy = np.concatenate(Xy_all, axis=0)
+    yy = np.concatenate(yy_all, axis=0)
+
+    return Xx, yx, Xy, yy
+
+
+# -----------------------------------------------------------------------------
+# DEAP GP setup
+# -----------------------------------------------------------------------------
+
+def _safe_div(x, y):
+    y = np.asarray(y)
+    out = np.zeros_like(np.asarray(x, dtype=np.float32), dtype=np.float32)
+    mask = np.abs(y) > 1e-12
+    out[mask] = np.asarray(x, dtype=np.float32)[mask] / y[mask]
+    return out
+
+
+def _safe_neg(x):
+    return -np.asarray(x, dtype=np.float32)
+
+
+def _make_pset():
     pset = gp.PrimitiveSet("MAIN", 3)
-    pset.renameArguments(ARG0="div_q")
-    pset.renameArguments(ARG1="dTdt")
-    pset.renameArguments(ARG2="s")
+    pset.renameArguments(ARG0="dTdx")
+    pset.renameArguments(ARG1="dTdy")
+    pset.renameArguments(ARG2="k")
 
     pset.addPrimitive(operator.add, 2)
     pset.addPrimitive(operator.sub, 2)
     pset.addPrimitive(operator.mul, 2)
-    pset.addPrimitive(operator.neg, 1)
+    pset.addPrimitive(_safe_div, 2)
+    pset.addPrimitive(_safe_neg, 1)
 
-    pset.addEphemeralConstant("c", lambda: random.uniform(-5, 5))
+    return pset
 
-    if not hasattr(creator, "FitnessMin"):
-        creator.create("FitnessMin", base.Fitness, weights=(-1.0,))
-    if not hasattr(creator, "Individual"):
-        creator.create("Individual", gp.PrimitiveTree, fitness=creator.FitnessMin)
+
+def _ensure_deap_creator():
+    if not hasattr(creator, "FitnessMinSR"):
+        creator.create("FitnessMinSR", base.Fitness, weights=(-1.0,))
+    if not hasattr(creator, "IndividualSR"):
+        creator.create("IndividualSR", gp.PrimitiveTree, fitness=creator.FitnessMinSR)
+
+
+def _fit_one_deap_gp(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    random_state: int = 0,
+    population_size: int = 1200,
+    generations: int = 30,
+    cxpb: float = 0.5,
+    mutpb: float = 0.3,
+    tournament_size: int = 5,
+    height_limit: int = 8,
+):
+    """
+    Fit one DEAP symbolic regressor y = f(dTdx, dTdy, k).
+    """
+    _ensure_deap_creator()
+    pset = _make_pset()
+
+    rng = random.Random(random_state)
+    np.random.seed(random_state)
+    random.seed(random_state)
 
     toolbox = base.Toolbox()
     toolbox.register("expr", gp.genHalfAndHalf, pset=pset, min_=1, max_=3)
-    toolbox.register("individual", tools.initIterate, creator.Individual, toolbox.expr)
+    toolbox.register("individual", tools.initIterate, creator.IndividualSR, toolbox.expr)
     toolbox.register("population", tools.initRepeat, list, toolbox.individual)
     toolbox.register("compile", gp.compile, pset=pset)
 
-    # -----------------------------------
-    # Fitness: residual should be zero
-    # -----------------------------------
-    def eval_pde(individual):
+    def eval_individual(individual):
         func = toolbox.compile(expr=individual)
-        residual = np.array([func(*row) for row in X])
+        try:
+            pred = func(X_train[:, 0], X_train[:, 1], X_train[:, 2])
 
-        mse = np.mean(residual**2)
-        size_penalty = 0.01 * len(individual)
+            if np.isscalar(pred):
+                pred = np.full_like(y_train, float(pred), dtype=np.float32)
+            else:
+                pred = np.asarray(pred, dtype=np.float32)
 
-        return (mse + size_penalty,)
+            if pred.shape != y_train.shape:
+                pred = np.asarray(pred).reshape(-1)
+                if pred.shape != y_train.shape:
+                    return (1e12,)
 
-    toolbox.register("evaluate", eval_pde)
-    toolbox.register("select", tools.selTournament, tournsize=3)
+            if not np.isfinite(pred).all():
+                return (1e12,)
+
+            mse = float(np.mean((pred - y_train) ** 2))
+            penalty = 1e-6 * len(individual)
+            return (mse + penalty,)
+
+        except Exception:
+            return (1e12,)
+
+    toolbox.register("evaluate", eval_individual)
+    toolbox.register("select", tools.selTournament, tournsize=tournament_size)
     toolbox.register("mate", gp.cxOnePoint)
     toolbox.register("expr_mut", gp.genFull, min_=0, max_=2)
     toolbox.register("mutate", gp.mutUniform, expr=toolbox.expr_mut, pset=pset)
 
-    toolbox.decorate("mate", gp.staticLimit(operator.attrgetter("height"), 6))
-    toolbox.decorate("mutate", gp.staticLimit(operator.attrgetter("height"), 6))
+    toolbox.decorate("mate", gp.staticLimit(key=operator.attrgetter("height"), max_value=height_limit))
+    toolbox.decorate("mutate", gp.staticLimit(key=operator.attrgetter("height"), max_value=height_limit))
 
-    # -----------------------------------
-    # Run GP
-    # -----------------------------------
-    pop = toolbox.population(n=pop_size)
+    pop = toolbox.population(n=population_size)
     hof = tools.HallOfFame(1)
 
+    stats = tools.Statistics(lambda ind: ind.fitness.values[0])
+    stats.register("min", np.min)
+    stats.register("mean", np.mean)
+
     algorithms.eaSimple(
-        pop, toolbox,
-        cxpb=0.5,
-        mutpb=0.2,
-        ngen=ngen,
+        population=pop,
+        toolbox=toolbox,
+        cxpb=cxpb,
+        mutpb=mutpb,
+        ngen=generations,
+        stats=stats,
         halloffame=hof,
-        verbose=True
+        verbose=False,
     )
 
-    best_eq = hof[0]
-    return best_eq
-def deap_learn_heat_flux_gp(T, k, qx, qy, dx=1.0):
+    best = hof[0]
+    best_func = toolbox.compile(expr=best)
+
+    return best, best_func
+
+
+def fit_deap_from_rows(
+    Xx_train: np.ndarray,
+    yx_train: np.ndarray,
+    Xy_train: np.ndarray,
+    yy_train: np.ndarray,
+    Xx_eval: np.ndarray | None = None,
+    yx_eval: np.ndarray | None = None,
+    Xy_eval: np.ndarray | None = None,
+    yy_eval: np.ndarray | None = None,
+    *,
+    population_size: int = 1200,
+    generations: int = 30,
+):
     """
-    Learns symbolic expressions for qx and qy using GP,
-    explicitly including k so GP can discover q = -k * grad(T).
-
-    Inputs to GP:
-        k, T, dTdx, dTdy
+    Fit qx and qy DEAP regressors from already-prepared rows.
     """
-    # -------------------------------------------------
-    # 1. Compute gradients
-    # -------------------------------------------------
-    dTdy, dTdx = np.gradient(T, dx, dx, edge_order=2)
-
-    # -------------------------------------------------
-    # 2. Flatten data for GP
-    # -------------------------------------------------
-    dTdx_f = dTdx.ravel()
-    dTdy_f = dTdy.ravel()
-    k_f = k.ravel()
-    qx_f = qx.ravel()
-    qy_f = qy.ravel()
-
-    # Feature matrix
-    # X0 = dTdx, X1 = dTdy, X2 = k
-    X = np.column_stack([dTdx_f, dTdy_f, k_f])
-
-    # Optional: remove degenerate points
-    mask = np.isfinite(X).all(axis=1)
-
-    X = X[mask]
-    qx_f = qx_f[mask]
-    qy_f = qy_f[mask]
-    # -------------------------------------------------
-    # 3. Primitive set
-    # -------------------------------------------------
-    pset = gp.PrimitiveSet("MAIN", arity=3)
-    pset.renameArguments(ARG0="dTdx", ARG1="dTdy", ARG2="k")
-
-    pset.addPrimitive(operator.add, 2)
-    pset.addPrimitive(operator.sub, 2)
-    pset.addPrimitive(operator.mul, 2)
-
-    def protected_div(a, b):
-        return a / b if abs(b) > 1e-12 else 0.0
-
-    pset.addPrimitive(protected_div, 2)
-    pset.addPrimitive(operator.neg, 1)
-
-    pset.addEphemeralConstant("rand", lambda: random.uniform(-1.0, 1.0))
-
-    # -------------------------------------------------
-    # 4. Fitness + individual definitions
-    # -------------------------------------------------
-    if "FitnessMin" not in creator.__dict__:
-        creator.create("FitnessMin", base.Fitness, weights=(-1.0,))
-    if "Individual" not in creator.__dict__:
-        creator.create("Individual", gp.PrimitiveTree, fitness=creator.FitnessMin)
-
-    toolbox = base.Toolbox()
-
-    toolbox.register("expr", gp.genHalfAndHalf, pset=pset, min_=1, max_=3)
-    toolbox.register("individual", tools.initIterate, creator.Individual, toolbox.expr)
-    toolbox.register("population", tools.initRepeat, list, toolbox.individual)
-
-    toolbox.register("compile", gp.compile, pset=pset)
-
-    # -------------------------------------------------
-    # 5. Fitness function factory
-    # -------------------------------------------------
-    def make_fitness(y_true):
-        def fitness(individual):
-            func = toolbox.compile(expr=individual)
-            try:
-                y_pred = np.array([func(*x) for x in X])
-                mse = np.mean((y_pred - y_true) ** 2)
-            except Exception:
-                return (1e12,)
-            return (mse,)
-        return fitness
-
-    # -------------------------------------------------
-    # 6. Train GP for qx
-    # -------------------------------------------------
-    toolbox.register("evaluate", make_fitness(qx_f))
-    toolbox.register("select", tools.selTournament, tournsize=3)
-    toolbox.register("mate", gp.cxOnePoint)
-    toolbox.register("mutate", gp.mutUniform, expr=toolbox.expr, pset=pset)
-
-    toolbox.decorate("mate", gp.staticLimit(key=len, max_value=17))
-    toolbox.decorate("mutate", gp.staticLimit(key=len, max_value=17))
-
-    pop = toolbox.population(3000)
-    hof_qx = tools.HallOfFame(1)
-
-    algorithms.eaSimple(
-        pop,
-        toolbox,
-        cxpb=0.5,
-        mutpb=0.3,
-        ngen=30,
-        halloffame=hof_qx,
-        verbose=False
+    best_qx, fn_qx = _fit_one_deap_gp(
+        Xx_train, yx_train,
+        random_state=0,
+        population_size=population_size,
+        generations=generations,
+    )
+    best_qy, fn_qy = _fit_one_deap_gp(
+        Xy_train, yy_train,
+        random_state=1,
+        population_size=population_size,
+        generations=generations,
     )
 
-    best_qx = hof_qx[0]
-    func_qx = toolbox.compile(expr=best_qx)
+    if Xx_eval is None:
+        Xx_eval, yx_eval = Xx_train, yx_train
+    if Xy_eval is None:
+        Xy_eval, yy_eval = Xy_train, yy_train
 
-    # -------------------------------------------------
-    # 7. Train GP for qy
-    # -------------------------------------------------
-    toolbox.unregister("evaluate")
-    toolbox.register("evaluate", make_fitness(qy_f))
+    qx_pred_eval = fn_qx(Xx_eval[:, 0], Xx_eval[:, 1], Xx_eval[:, 2])
+    qy_pred_eval = fn_qy(Xy_eval[:, 0], Xy_eval[:, 1], Xy_eval[:, 2])
 
-    pop = toolbox.population(3000)
-    hof_qy = tools.HallOfFame(1)
+    if np.isscalar(qx_pred_eval):
+        qx_pred_eval = np.full_like(yx_eval, float(qx_pred_eval), dtype=np.float32)
+    else:
+        qx_pred_eval = np.asarray(qx_pred_eval, dtype=np.float32)
 
-    algorithms.eaSimple(
-        pop,
-        toolbox,
-        cxpb=0.5,
-        mutpb=0.3,
-        ngen=30,
-        halloffame=hof_qy,
-        verbose=False
-    )
+    if np.isscalar(qy_pred_eval):
+        qy_pred_eval = np.full_like(yy_eval, float(qy_pred_eval), dtype=np.float32)
+    else:
+        qy_pred_eval = np.asarray(qy_pred_eval, dtype=np.float32)
 
-    best_qy = hof_qy[0]
-    func_qy = toolbox.compile(expr=best_qy)
+    qx_mse = float(np.mean((qx_pred_eval - yx_eval) ** 2))
+    qy_mse = float(np.mean((qy_pred_eval - yy_eval) ** 2))
+    q_mse = 0.5 * (qx_mse + qy_mse)
 
-    # -------------------------------------------------
-    # 8. Predictions
-    # -------------------------------------------------
-    qx_pred = np.array([func_qx(*x) for x in X])
-    qy_pred = np.array([func_qy(*x) for x in X])
-
-    q_mse = float(np.mean((qx_pred - qx_f)**2 + (qy_pred - qy_f)**2))
     return {
-        "best_qx_tree": best_qx,
-        "best_qy_tree": best_qy,
-        "qx_expression": str(best_qx),
-        "qy_expression": str(best_qy),
+        "est_qx": best_qx,
+        "est_qy": best_qy,
+        "qx_expression": _pretty_expr(best_qx),
+        "qy_expression": _pretty_expr(best_qy),
+        "qx_pred_eval": qx_pred_eval,
+        "qy_pred_eval": qy_pred_eval,
+        "qx_mse": qx_mse,
+        "qy_mse": qy_mse,
         "q_mse": q_mse,
+        "n_train_x": int(len(yx_train)),
+        "n_train_y": int(len(yy_train)),
+        "n_eval_x": int(len(yx_eval)),
+        "n_eval_y": int(len(yy_eval)),
+    }
+
+
+# -----------------------------------------------------------------------------
+# Main convenience API
+# -----------------------------------------------------------------------------
+
+def deap_learn_heat_flux_gp(
+    T,
+    k,
+    qx,
+    qy,
+    dx: float = 1.0,
+    crop: int = 0,
+    *,
+    population_size: int = 50,
+    generations: int = 100,
+):
+    Xx, yx, Xy, yy = build_sr_rows(T, k, qx, qy, dx=dx, crop=crop)
+    return fit_deap_from_rows(
+        Xx, yx, Xy, yy,
+        population_size=population_size,
+        generations=generations,
+    )
+
+
+def compare_gt_vs_augmented_deap(
+    T_gt,
+    k_gt,
+    qx_gt,
+    qy_gt,
+    T_pred,
+    k_pred,
+    qx_pred,
+    qy_pred,
+    dx: float = 1.0,
+    crop: int = 2,
+    eval_on_gt: bool = True,
+    *,
+    population_size: int = 1200,
+    generations: int = 30,
+):
+    """
+    Compare:
+      1) DEAP trained on GT only
+      2) DEAP trained on GT + predicted rows
+    """
+    Xx_gt, yx_gt, Xy_gt, yy_gt = build_sr_rows(T_gt, k_gt, qx_gt, qy_gt, dx=dx, crop=crop)
+    Xx_pr, yx_pr, Xy_pr, yy_pr = build_sr_rows(T_pred, k_pred, qx_pred, qy_pred, dx=dx, crop=crop)
+
+    Xx_aug = np.concatenate([Xx_gt, Xx_pr], axis=0)
+    yx_aug = np.concatenate([yx_gt, yx_pr], axis=0)
+    Xy_aug = np.concatenate([Xy_gt, Xy_pr], axis=0)
+    yy_aug = np.concatenate([yy_gt, yy_pr], axis=0)
+
+    if eval_on_gt:
+        Xx_eval, yx_eval = Xx_gt, yx_gt
+        Xy_eval, yy_eval = Xy_gt, yy_gt
+    else:
+        Xx_eval = yx_eval = Xy_eval = yy_eval = None
+
+    gt_only = fit_deap_from_rows(
+        Xx_train=Xx_gt,
+        yx_train=yx_gt,
+        Xy_train=Xy_gt,
+        yy_train=yy_gt,
+        Xx_eval=Xx_eval,
+        yx_eval=yx_eval,
+        Xy_eval=Xy_eval,
+        yy_eval=yy_eval,
+        population_size=population_size,
+        generations=generations,
+    )
+
+    augmented = fit_deap_from_rows(
+        Xx_train=Xx_aug,
+        yx_train=yx_aug,
+        Xy_train=Xy_aug,
+        yy_train=yy_aug,
+        Xx_eval=Xx_eval,
+        yx_eval=yx_eval,
+        Xy_eval=Xy_eval,
+        yy_eval=yy_eval,
+        population_size=population_size,
+        generations=generations,
+    )
+
+    return {
+        "gt_only": gt_only,
+        "augmented": augmented,
+        "n_gt_x": int(len(yx_gt)),
+        "n_gt_y": int(len(yy_gt)),
+        "n_pred_x": int(len(yx_pr)),
+        "n_pred_y": int(len(yy_pr)),
+        "n_aug_x": int(len(yx_aug)),
+        "n_aug_y": int(len(yy_aug)),
     }

@@ -355,6 +355,7 @@ def main():
     w_bc=1e-2,
     w_smooth=0.0,
     )
+    physics_fn = None
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
     physics_name = "none"
 

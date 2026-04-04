@@ -98,6 +98,8 @@ def main():
     ap.add_argument("--w_bc", type=float, default=1e-2)
     ap.add_argument("--w_smooth", type=float, default=0.0)
     ap.add_argument("--val_batches", type=int, default=32)
+    ap.add_argument("--w_t_recon", type=float, default=0.0)
+    ap.add_argument("--w_fourier_recon", type=float, default=0.0)   
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -170,6 +172,8 @@ def main():
         w_fourier=float(args.w_fourier),
         w_bc=float(args.w_bc),
         w_smooth=float(args.w_smooth),
+        w_t_recon=float(args.w_t_recon),
+        w_fourier_recon=float(args.w_fourier_recon),
     )
 
     if not args.out_dir:
@@ -247,15 +251,16 @@ def main():
         ckpt = {
             "state_dict": model.state_dict(),
             "model_cfg": asdict(model_cfg),
-            "cache_dir": args.cache_dir,
-            "weights": {
-                "w_sup": float(args.w_sup),
-                "w_stay": float(args.w_stay),
-                "w_phys": float(args.w_phys),
-                "w_pde": float(args.w_pde),
-                "w_fourier": float(args.w_fourier),
-                "w_bc": float(args.w_bc),
-                "w_smooth": float(args.w_smooth),
+            "cache_dir": args.cache_dir,"weights": {
+            "w_sup": float(args.w_sup),
+            "w_stay": float(args.w_stay),
+            "w_phys": float(args.w_phys),
+            "w_pde": float(args.w_pde),
+            "w_fourier": float(args.w_fourier),
+            "w_bc": float(args.w_bc),
+            "w_smooth": float(args.w_smooth),
+            "w_t_recon": float(args.w_t_recon),
+            "w_fourier_recon": float(args.w_fourier_recon),
             },
             "epoch": epoch,
             "global_step": global_step,

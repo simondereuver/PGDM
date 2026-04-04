@@ -25,6 +25,11 @@ class HeatConductionLossConfig:
     w_bc: float = 1e-2
     w_smooth: float = 0.0
 
+    # new: train on the same loop you evaluate
+    w_t_recon: float = 0.0
+    w_fourier_recon: float = 0.0
+    recon_bc: str = "neumann"
+
 
 # -----------------------------------------------------------------------------
 # Small helpers
@@ -296,7 +301,97 @@ def _faces_from_cell_center(
 
     return qx_p, qx_m, qy_p, qy_m
 
+def _estimate_initial_temperature_from_first_flux(
+    T1: torch.Tensor,       # (B,H,W) = first saved temperature, i.e. after flux[0] update
+    qx_p0: torch.Tensor,    # (B,H,W)
+    qx_m0: torch.Tensor,    # (B,H,W)
+    qy_p0: torch.Tensor,    # (B,H,W)
+    qy_m0: torch.Tensor,    # (B,H,W)
+    source0: torch.Tensor,  # (B,H,W)
+    *,
+    dt: float,
+    dx: float,
+    bc: str = "neumann",
+) -> torch.Tensor:
+    """
+    Estimate the pre-step temperature T0 from the first saved temperature T1:
 
+        T1 = T0 + dt * (div_q0 + source0)
+
+    so
+
+        T0 = T1 - dt * (div_q0 + source0)
+
+    This is exact for your solver when save_every == 1.
+    """
+    Iy = slice(1, -1)
+    Ix = slice(1, -1)
+
+    div_q0 = torch.zeros_like(T1)
+    div_q0[:, Iy, Ix] = -(
+        qx_p0[:, Iy, Ix] - qx_m0[:, Iy, Ix]
+        + qy_p0[:, Iy, Ix] - qy_m0[:, Iy, Ix]
+    ) / float(dx)
+
+    T0 = T1.clone()
+    T0[:, Iy, Ix] = T1[:, Iy, Ix] - float(dt) * (div_q0[:, Iy, Ix] + source0[:, Iy, Ix])
+
+    if bc == "neumann":
+        T0[:, 0, :] = T0[:, 1, :]
+        T0[:, -1, :] = T0[:, -2, :]
+        T0[:, :, 0] = T0[:, :, 1]
+        T0[:, :, -1] = T0[:, :, -2]
+
+    return T0
+
+
+def _reconstruct_temperature_from_face_fluxes(
+    qx_p: torch.Tensor,     # (B,T,H,W)
+    qx_m: torch.Tensor,     # (B,T,H,W)
+    qy_p: torch.Tensor,     # (B,T,H,W)
+    qy_m: torch.Tensor,     # (B,T,H,W)
+    T0: torch.Tensor,       # (B,H,W)
+    source: torch.Tensor,   # (B,T,H,W)
+    *,
+    dt: float,
+    dx: float,
+    bc: str = "neumann",
+) -> torch.Tensor:
+    """
+    Differentiable version of reconstruct_from_flux_faces().
+
+    Returns:
+      T_recon: (B,T,H,W)
+    """
+    B, T_steps, H, W = qx_p.shape
+    Iy = slice(1, -1)
+    Ix = slice(1, -1)
+
+    T_prev = T0
+    T_out = []
+
+    for t in range(T_steps):
+        div_q = torch.zeros_like(T_prev)
+        div_q[:, Iy, Ix] = -(
+            qx_p[:, t, Iy, Ix] - qx_m[:, t, Iy, Ix]
+            + qy_p[:, t, Iy, Ix] - qy_m[:, t, Iy, Ix]
+        ) / float(dx)
+
+        T_new = T_prev.clone()
+        T_new[:, Iy, Ix] = T_prev[:, Iy, Ix] + float(dt) * (
+            div_q[:, Iy, Ix] + source[:, t, Iy, Ix]
+        )
+
+        if bc == "neumann":
+            T_new[:, 0, :] = T_new[:, 1, :]
+            T_new[:, -1, :] = T_new[:, -2, :]
+            T_new[:, :, 0] = T_new[:, :, 1]
+            T_new[:, :, -1] = T_new[:, :, -2]
+
+        T_out.append(T_new)
+        T_prev = T_new
+
+    return torch.stack(T_out, dim=1)  # (B,T,H,W)
 # -----------------------------------------------------------------------------
 # Boundary losses
 # -----------------------------------------------------------------------------
@@ -354,6 +449,9 @@ def make_hc_physics_loss(
     w_fourier: float = 0.1,
     w_bc: float = 1e-2,
     w_smooth: float = 0.0,
+    w_t_recon: float = 0.0,
+    w_fourier_recon: float = 0.0,
+    recon_bc: str = "neumann",
 ) -> Callable[[torch.Tensor, dict, torch.Tensor], torch.Tensor]:
     """
     Returns:
@@ -401,6 +499,9 @@ def make_hc_physics_loss(
         w_fourier=w_fourier,
         w_bc=w_bc,
         w_smooth=w_smooth,
+        w_t_recon=w_t_recon,
+        w_fourier_recon=w_fourier_recon,
+        recon_bc=recon_bc,
     )
 
     def physics_loss_fn(
@@ -484,7 +585,58 @@ def make_hc_physics_loss(
                     rhs = div_q + source[:, 1:, 1:-1, 1:-1]
                     loss_pde = (dTdt[:, :, 1:-1, 1:-1] - rhs).pow(2).mean()
                     loss = loss + float(cfg.w_pde) * loss_pde
+                        # --------------------------------------------------------------
+            # New: reconstruct T from predicted flux and train on that loop.
+            # Exact only when save_every == 1.
+            # --------------------------------------------------------------
+            if (cfg.w_t_recon > 0 or cfg.w_fourier_recon > 0) and int(cfg.save_every) == 1:
+                # Estimate initial temperature from first saved T and first predicted flux
+                T0_est = _estimate_initial_temperature_from_first_flux(
+                    T1=T[:, 0],
+                    qx_p0=qx_p[:, 0],
+                    qx_m0=qx_m[:, 0],
+                    qy_p0=qy_p[:, 0],
+                    qy_m0=qy_m[:, 0],
+                    source0=source[:, 0],
+                    dt=cfg.dt_saved,
+                    dx=cfg.dx,
+                    bc=cfg.recon_bc,
+                )
 
+                # Reconstruct the whole saved temperature trajectory from predicted flux
+                T_recon = _reconstruct_temperature_from_face_fluxes(
+                    qx_p=qx_p,
+                    qx_m=qx_m,
+                    qy_p=qy_p,
+                    qy_m=qy_m,
+                    T0=T0_est,
+                    source=source,
+                    dt=cfg.dt_saved,
+                    dx=cfg.dx,
+                    bc=cfg.recon_bc,
+                )  # (B,T,H,W)
+
+                # t=0 is trivial by construction, so supervise from t>=1
+                if cfg.w_t_recon > 0 and T_steps > 1:
+                    loss_t_recon = (T_recon[:, 1:] - T[:, 1:]).pow(2).mean()
+                    loss = loss + float(cfg.w_t_recon) * loss_t_recon
+
+                # Fourier consistency using reconstructed temperature, not GT temperature
+                if cfg.w_fourier_recon > 0 and T_steps > 1:
+                    qx_p_rec_tgt, qx_m_rec_tgt, qy_p_rec_tgt, qy_m_rec_tgt = _solver_face_flux_targets_from_T(
+                        T_prev=T_recon[:, :-1],
+                        k_cc=k_cc,
+                        dx=cfg.dx,
+                    )
+
+                    loss_fourier_recon = (
+                        (qx_p_pred - qx_p_rec_tgt).pow(2).mean()
+                        + (qx_m_pred - qx_m_rec_tgt).pow(2).mean()
+                        + (qy_p_pred - qy_p_rec_tgt).pow(2).mean()
+                        + (qy_m_pred - qy_m_rec_tgt).pow(2).mean()
+                    ) / 4.0
+
+                    loss = loss + float(cfg.w_fourier_recon) * loss_fourier_recon
             return loss
 
         # ------------------------------------------------------------------

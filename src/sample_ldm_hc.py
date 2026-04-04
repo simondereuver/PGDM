@@ -164,7 +164,8 @@ def main():
 
     ap.add_argument("--n", type=int, default=8, help="number of indices to sample")
     ap.add_argument("--seed", type=int, default=0)
-
+    ap.add_argument("--split_npz", type=str, default="", help="npz file containing train/val/test source indices")
+    ap.add_argument("--split_name", type=str, default="test", choices=["train", "val", "test"])
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--rho", type=float, default=7.0)
     ap.add_argument("--sigma_recon", type=float, default=1.0)
@@ -233,9 +234,32 @@ def main():
     )
 
     # choose indices
-    all_idx = np.arange(len(base_ds))
+    all_idx = np.arange(len(base_ds))# choose indices
     rng = np.random.default_rng(int(args.seed))
-    pick = rng.choice(all_idx, size=int(args.n), replace=False).tolist()
+    
+    if args.split_npz:
+        if not os.path.exists(args.split_npz):
+            raise FileNotFoundError(f"Split file not found: {args.split_npz}")
+    
+        zsplit = np.load(args.split_npz)
+        if args.split_name not in zsplit:
+            raise KeyError(f"Split file {args.split_npz} does not contain key '{args.split_name}'")
+    
+        split_indices = np.asarray(zsplit[args.split_name], dtype=np.int64)
+    
+        if len(split_indices) == 0:
+            raise ValueError(f"Split '{args.split_name}' is empty in {args.split_npz}")
+        if int(args.n) > len(split_indices):
+            raise ValueError(
+                f"Requested n={args.n}, but split '{args.split_name}' only has {len(split_indices)} samples"
+            )
+    
+        pick = rng.choice(split_indices, size=int(args.n), replace=False).tolist()
+        print(f"[split] Sampling {len(pick)} sample(s) from '{args.split_name}' split")
+    else:
+        all_idx = np.arange(len(base_ds))
+        pick = rng.choice(all_idx, size=int(args.n), replace=False).tolist()
+        print("[split] No split file provided; sampling from full dataset")
 
     # build UNet (MUST match training config)
     H_lat = args.H // 4
@@ -344,7 +368,7 @@ def main():
             {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(2.0)}
         )
 
-        #-
+        #
         # B) Recon sanity test: start from z0 + sigma*eps and denoise sigma->0
         sigma_recon = float(args.sigma_recon)
         sigmas_recon = karras_sigmas(sigma_min=sigma_min, sigma_max=sigma_recon, steps=int(args.steps), rho=float(args.rho), device=device)
