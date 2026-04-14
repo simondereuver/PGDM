@@ -291,10 +291,51 @@ def reconstruct_from_flux_faces(
     if not has_batch:
         flux_faces = flux_faces[None, ...]
         T0 = T0[None, ...]
-        if source is not None:
-            source = source[None, ...]
 
     B, T, _, Ny, Nx = flux_faces.shape
+
+    # FIX (low-correlation bug): source can be passed as a 2D map (Ny,Nx).
+    # Older code treated that as time-indexed and effectively used source[t, :],
+    # which corrupted T reconstruction. Canonicalize everything to (B,T,Ny,Nx).
+    # Accept common inputs:
+    #   (Ny, Nx)              -> time-constant map for all batch/time
+    #   (T, Ny, Nx)           -> per-time map shared across batch
+    #   (B, Ny, Nx)           -> per-sample time-constant map
+    #   (B, T, Ny, Nx)        -> fully specified
+    if source is not None:
+        source = np.asarray(source, dtype=np.float32)
+
+        if source.ndim == 2:
+            source = np.broadcast_to(source[None, None, :, :], (B, T, Ny, Nx))
+        elif source.ndim == 3:
+            if source.shape == (T, Ny, Nx):
+                source = np.broadcast_to(source[None, :, :, :], (B, T, Ny, Nx))
+            elif source.shape == (B, Ny, Nx):
+                source = np.broadcast_to(source[:, None, :, :], (B, T, Ny, Nx))
+            elif source.shape == (1, Ny, Nx):
+                source = np.broadcast_to(source[:, None, :, :], (B, T, Ny, Nx))
+            else:
+                raise ValueError(
+                    f"Invalid 3D source shape {source.shape}; expected "
+                    f"(T,Ny,Nx), (B,Ny,Nx), or (1,Ny,Nx) with B={B}, T={T}, Ny={Ny}, Nx={Nx}."
+                )
+        elif source.ndim == 4:
+            if source.shape == (B, T, Ny, Nx):
+                pass
+            elif source.shape == (1, T, Ny, Nx):
+                source = np.broadcast_to(source, (B, T, Ny, Nx))
+            elif source.shape == (B, 1, Ny, Nx):
+                source = np.broadcast_to(source, (B, T, Ny, Nx))
+            elif source.shape == (1, 1, Ny, Nx):
+                source = np.broadcast_to(source, (B, T, Ny, Nx))
+            else:
+                raise ValueError(
+                    f"Invalid 4D source shape {source.shape}; expected (B,T,Ny,Nx) or broadcastable "
+                    f"singleton variants with B={B}, T={T}, Ny={Ny}, Nx={Nx}."
+                )
+        else:
+            raise ValueError(f"Invalid source ndim={source.ndim}; expected 2, 3, or 4.")
+
     out = np.zeros((B, T, 3, Ny, Nx), dtype=np.float32)
 
     Iy = slice(1, -1)

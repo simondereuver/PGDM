@@ -105,3 +105,78 @@ def vae_loss(recon_x, x, mu, logvar, beta: float = 1e-4):
 
     total = recon_loss + beta * kl
     return total, recon_loss, kl
+
+def masked_channelwise_mse(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    valid_mask: torch.Tensor,
+    ch_weights: torch.Tensor | None = None,
+):
+    """
+    pred,target: (B,C,T,H,W)
+    valid_mask:  (C,H,W), (1,C,1,H,W), or (B,C,1,H,W)
+    Returns:
+      loss: scalar
+      mse_c: (C,) channelwise masked MSE
+    """
+    if pred.ndim != 5 or target.ndim != 5:
+        raise ValueError(f"Expected pred/target ndim=5, got {pred.ndim} and {target.ndim}")
+    if pred.shape != target.shape:
+        raise ValueError(f"Shape mismatch: pred={tuple(pred.shape)} vs target={tuple(target.shape)}")
+
+    if valid_mask.ndim == 3:
+        # (C,H,W) -> (1,C,1,H,W)
+        mask = valid_mask.unsqueeze(0).unsqueeze(2)
+    elif valid_mask.ndim == 5:
+        mask = valid_mask
+    else:
+        raise ValueError(
+            "valid_mask must have shape (C,H,W), (1,C,1,H,W), or (B,C,1,H,W); "
+            f"got {tuple(valid_mask.shape)}"
+        )
+
+    mask = mask.to(device=pred.device, dtype=pred.dtype)
+
+    try:
+        mask = mask.expand_as(pred)
+    except RuntimeError as e:
+        raise ValueError(
+            f"valid_mask with shape {tuple(mask.shape)} cannot broadcast to pred shape {tuple(pred.shape)}"
+        ) from e
+
+    denom_c = mask.sum(dim=(0, 2, 3, 4)).clamp_min(1.0)  # (C,)
+    mse_c = ((pred - target).pow(2) * mask).sum(dim=(0, 2, 3, 4)) / denom_c  # (C,)
+
+    if ch_weights is None:
+        loss = mse_c.mean()
+    else:
+        w = ch_weights.to(device=pred.device, dtype=pred.dtype)
+        if w.ndim != 1 or w.numel() != pred.shape[1]:
+            raise ValueError(
+                f"ch_weights must have shape ({pred.shape[1]},), got {tuple(w.shape)}"
+            )
+        loss = (w * mse_c).sum() / w.sum().clamp_min(1e-12)
+
+    return loss, mse_c
+
+def masked_vae_loss(
+    recon_x,
+    x,
+    valid_mask,
+    mu,
+    logvar,
+    beta: float = 1e-4,
+    ch_weights: torch.Tensor | None = None,
+):
+    """VAE loss with channelwise-balanced masked reconstruction MSE."""
+    recon_loss, _mse_c = masked_channelwise_mse(
+        recon_x,
+        x,
+        valid_mask,
+        ch_weights=ch_weights,
+    )
+
+    kl = 0.5 * torch.mean(torch.exp(logvar) + mu.pow(2) - 1.0 - logvar)
+
+    total = recon_loss + beta * kl
+    return total, recon_loss, kl

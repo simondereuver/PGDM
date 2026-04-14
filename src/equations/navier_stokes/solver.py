@@ -64,6 +64,25 @@ def faces_to_centers(u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarr
 def div_mac(u: np.ndarray, v: np.ndarray, dx: float, dy: float) -> np.ndarray:
     return (u[:, 1:] - u[:, :-1]) / dx + (v[1:, :] - v[:-1, :]) / dy
 
+def abs_stats_on_fluid(a: np.ndarray, fluid_mask: np.ndarray) -> dict[str, float]:
+    """
+    Compute abs-value diagnostics on fluid cells only.
+    Returns max / p99 / mean / std of |a|.
+    """
+    vals = np.abs(np.asarray(a, dtype=np.float64)[fluid_mask])
+    if vals.size == 0:
+        return {
+            "max": 0.0,
+            "p99": 0.0,
+            "mean": 0.0,
+            "std": 0.0,
+        }
+    return {
+        "max": float(np.max(vals)),
+        "p99": float(np.percentile(vals, 99.0)),
+        "mean": float(np.mean(vals)),
+        "std": float(np.std(vals)),
+    }
 
 def grad_phi_to_faces(
     phi: np.ndarray,
@@ -369,13 +388,21 @@ def project_velocity(
     A: sp.csr_matrix,
     A_factor: Optional[object],
     mask_c: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    return_diag: bool = False,
+):
     """
     Project a face-velocity field onto a divergence-controlled field using the same
     BC/obstacle logic as the main solver step.
+
     Returns:
-      u_new, v_new, phi
+      if return_diag is False:
+          u_new, v_new, phi
+      else:
+          u_new, v_new, phi, diag
     """
+    fluid_mask = ~mask_c.astype(bool)
+
     apply_inflow_and_wall_bcs(u_star, v_star, params, yc)
     solid_u, solid_v = enforce_obstacle_faces(u_star, v_star, mask_c, return_masks=True)
 
@@ -409,7 +436,33 @@ def project_velocity(
     apply_inflow_and_wall_bcs(u_new, v_new, params, yc)
     enforce_obstacle_faces(u_new, v_new, mask_c)
 
-    return u_new, v_new, phi
+    if not return_diag:
+        return u_new, v_new, phi
+
+    div_post = div_mac(u_new, v_new, dx, dy).astype(np.float64)
+    div_post = div_post.copy()
+    div_post[mask_c] = 0.0
+
+    phi_stats = abs_stats_on_fluid(phi, fluid_mask)
+    div_star_stats = abs_stats_on_fluid(div_star, fluid_mask)
+    div_post_stats = abs_stats_on_fluid(div_post, fluid_mask)
+
+    diag = {
+        "phi_abs_max": phi_stats["max"],
+        "phi_abs_p99": phi_stats["p99"],
+        "phi_abs_mean": phi_stats["mean"],
+        "phi_abs_std": phi_stats["std"],
+        "div_star_abs_max": div_star_stats["max"],
+        "div_star_abs_p99": div_star_stats["p99"],
+        "div_star_abs_mean": div_star_stats["mean"],
+        "div_star_abs_std": div_star_stats["std"],
+        "div_post_abs_max": div_post_stats["max"],
+        "div_post_abs_p99": div_post_stats["p99"],
+        "div_post_abs_mean": div_post_stats["mean"],
+        "div_post_abs_std": div_post_stats["std"],
+    }
+
+    return u_new, v_new, phi, diag
 
 
 def simulation_step(
@@ -424,7 +477,9 @@ def simulation_step(
     A_factor: Optional[object],
     mask_c: np.ndarray,
     external_force: Optional[np.ndarray] = None,  # (ny,nx,2) at centers
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    return_diag: bool = False,
+):
     apply_inflow_and_wall_bcs(u, v, params, yc)
     enforce_obstacle_faces(u, v, mask_c)
 
@@ -466,7 +521,7 @@ def simulation_step(
     v_star = v_adv + params.dt * (v_diff + fy_v)
 
     # Projection
-    u_new, v_new, p_new = project_velocity(
+    proj_out = project_velocity(
         u_star,
         v_star,
         params,
@@ -476,14 +531,24 @@ def simulation_step(
         A,
         A_factor,
         mask_c,
+        return_diag=return_diag,
     )
 
+    if return_diag:
+        u_new, v_new, p_new, diag = proj_out
+        return u_new, v_new, p_new, diag
+
+    u_new, v_new, p_new = proj_out
     return u_new, v_new, p_new
+    
+def run_simulation(
+    params: NSParamsMAC,
+) -> Dict[str, np.ndarray]:
+    """Run NS rollout and save coarse observations.
 
-def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
-    # local import to avoid circular import with force_field.py
-    from .force_field import compute_momentum_terms_step
-
+    Args:
+        params: Solver/grid/physics configuration.
+    """
     xc, yc, dx, dy = make_grid(params)
     ny, nx = params.ny, params.nx
 
@@ -498,7 +563,6 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
     mask_c = params.obstacle_mask.astype(bool)
     sdf = sdf_from_mask(mask_c, dx, dy)
 
-    # Poisson operator with outflow Dirichlet + obstacle masking
     A = poisson_matrix_init(nx, ny, dx, dy, mask_c)
 
     A_factor = None
@@ -509,42 +573,105 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
             A_factor = None
 
     stride = max(1, int(params.save_stride))
-    n_save = (params.steps // stride) + 1
+    if params.steps % stride != 0:
+        raise RuntimeError("steps must be a multiple of save_stride")
 
+    T_force = params.steps // stride
+    n_save = T_force + 1
+
+    total_proj_calls = 1 + int(params.warmup_steps) + int(params.steps)
+
+    diag_phi_abs_max = np.zeros((total_proj_calls,), dtype=np.float32)
+    diag_phi_abs_p99 = np.zeros((total_proj_calls,), dtype=np.float32)
+
+    diag_div_star_abs_max = np.zeros((total_proj_calls,), dtype=np.float32)
+    diag_div_star_abs_p99 = np.zeros((total_proj_calls,), dtype=np.float32)
+
+    diag_div_post_abs_max = np.zeros((total_proj_calls,), dtype=np.float32)
+    diag_div_post_abs_p99 = np.zeros((total_proj_calls,), dtype=np.float32)
+
+    diag_is_saved_frame = np.zeros((total_proj_calls,), dtype=np.uint8)
+    diag_saved_frame_index = -np.ones((total_proj_calls,), dtype=np.int32)
+
+    proj_idx = 0
+    
+    # Saved center observation fields
     Uc = np.zeros((n_save, ny, nx, 2), dtype=np.float32)
     Pc = np.zeros((n_save, ny, nx), dtype=np.float32)
     Div = np.zeros((n_save, ny, nx), dtype=np.float32) if params.save_div else None
 
-    # Main training target: 6-channel momentum terms aligned with saved intervals
-    mterms_out = np.zeros((max(0, n_save - 1), ny, nx, 6), dtype=np.float32)
+    # Saved face fields for exact replay / diagnostics
+    U_faces = np.zeros((n_save, ny, nx + 1), dtype=np.float32)
+    V_faces = np.zeros((n_save, ny + 1, nx), dtype=np.float32)
 
-    # Make the initial state obstacle-aware and divergence-clean before recording
+    # Initial projection
     apply_inflow_and_wall_bcs(u, v, params, yc)
     enforce_obstacle_faces(u, v, mask_c)
-    u, v, p = project_velocity(u, v, params, dx, dy, yc, A, A_factor, mask_c)
+    u, v, p, diag = project_velocity(
+        u, v, params, dx, dy, yc, A, A_factor, mask_c, return_diag=True
+    )
 
-    # Optional warmup
+    diag_phi_abs_max[proj_idx] = np.float32(diag["phi_abs_max"])
+    diag_phi_abs_p99[proj_idx] = np.float32(diag["phi_abs_p99"])
+    diag_div_star_abs_max[proj_idx] = np.float32(diag["div_star_abs_max"])
+    diag_div_star_abs_p99[proj_idx] = np.float32(diag["div_star_abs_p99"])
+    diag_div_post_abs_max[proj_idx] = np.float32(diag["div_post_abs_max"])
+    diag_div_post_abs_p99[proj_idx] = np.float32(diag["div_post_abs_p99"])
+    diag_is_saved_frame[proj_idx] = 1
+    diag_saved_frame_index[proj_idx] = 0
+    proj_idx += 1
+
+    # Optional warmup (no forcing)
     for _ in range(int(params.warmup_steps)):
-        u, v, p = simulation_step(
-            u,
-            v,
-            p,
-            params,
-            dx,
-            dy,
-            yc,
-            A,
-            A_factor,
-            mask_c,
+        u, v, p, diag = simulation_step(
+            u, v, p,
+            params, dx, dy, yc, A, A_factor, mask_c,
             external_force=None,
+            return_diag=True,
         )
 
-    # Save initial frame
+        diag_phi_abs_max[proj_idx] = np.float32(diag["phi_abs_max"])
+        diag_phi_abs_p99[proj_idx] = np.float32(diag["phi_abs_p99"])
+        diag_div_star_abs_max[proj_idx] = np.float32(diag["div_star_abs_max"])
+        diag_div_star_abs_p99[proj_idx] = np.float32(diag["div_star_abs_p99"])
+        diag_div_post_abs_max[proj_idx] = np.float32(diag["div_post_abs_max"])
+        diag_div_post_abs_p99[proj_idx] = np.float32(diag["div_post_abs_p99"])
+        proj_idx += 1
+
+    expected_force_shape = (T_force, ny, nx, 2)
+
+    # Active observation pipeline is force-free.
+    force_true = np.zeros(expected_force_shape, dtype=np.float32)
+
+    if force_true.shape != expected_force_shape:
+        raise ValueError(
+            f"force schedule must have shape {expected_force_shape}, got {force_true.shape}"
+        )
+    if not np.isfinite(force_true).all():
+        raise ValueError("force schedule contains NaN or inf values")
+
+    # Replay contract: obstacle cells must be exactly zero in each coarse frame.
+    obs_vals = force_true[:, mask_c, :]
+    if obs_vals.size > 0 and not np.all(obs_vals == 0.0):
+        max_obs = float(np.max(np.abs(obs_vals)))
+        raise ValueError(
+            "force schedule must be exactly zero on obstacle cells; "
+            f"max |F| on obstacles = {max_obs:.3e}"
+        )
+
+    force_true = force_true.astype(np.float32, copy=False)
+
+    if params.force_debug:
+        print(f"[force_schedule] source=disabled shape={force_true.shape} mean|F|=0.000e+00")
+
+    # Save initial coarse frame
     save_idx = 0
     uc, vc = faces_to_centers(u, v)
     Uc[save_idx, ..., 0] = uc.astype(np.float32)
     Uc[save_idx, ..., 1] = vc.astype(np.float32)
     Pc[save_idx] = p.astype(np.float32)
+    U_faces[save_idx] = u.astype(np.float32)
+    V_faces[save_idx] = v.astype(np.float32)
 
     if params.save_div:
         d = div_mac(u, v, dx, dy).astype(np.float32)
@@ -553,96 +680,66 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
 
     save_idx += 1
 
-    # Accumulate momentum terms across each saved interval so mterms_out aligns with dt_frame
-    mterms_accum = np.zeros((ny, nx, 6), dtype=np.float64)
-    bucket_count = 0
+    # Main coarse loop: each coarse interval uses ONE fixed true force field
+    for k in range(T_force):
+        Fk = force_true[k].astype(np.float64)
 
-    for t in range(params.steps):
-        u_prev = u.copy()
-        v_prev = v.copy()
+        last_proj_idx_this_frame = -1
+        for _ in range(stride):
+            u, v, p, diag = simulation_step(
+                u, v, p,
+                params, dx, dy, yc, A, A_factor, mask_c,
+                external_force=Fk,
+                return_diag=True,
+            )
 
-        u_new, v_new, p_new = simulation_step(
-            u,
-            v,
-            p,
-            params,
-            dx,
-            dy,
-            yc,
-            A,
-            A_factor,
-            mask_c,
-            external_force=None,
-        )
+            diag_phi_abs_max[proj_idx] = np.float32(diag["phi_abs_max"])
+            diag_phi_abs_p99[proj_idx] = np.float32(diag["phi_abs_p99"])
+            diag_div_star_abs_max[proj_idx] = np.float32(diag["div_star_abs_max"])
+            diag_div_star_abs_p99[proj_idx] = np.float32(diag["div_star_abs_p99"])
+            diag_div_post_abs_max[proj_idx] = np.float32(diag["div_post_abs_max"])
+            diag_div_post_abs_p99[proj_idx] = np.float32(diag["div_post_abs_p99"])
 
-        uc_prev, vc_prev = faces_to_centers(u_prev, v_prev)
-        uc_next, vc_next = faces_to_centers(u_new, v_new)
+            last_proj_idx_this_frame = proj_idx
+            proj_idx += 1
 
-        mterms = compute_momentum_terms_step(
-            uc_prev,
-            vc_prev,
-            uc_next,
-            vc_next,
-            p_new,
-            mask_c,
-            dx,
-            dy,
-            dt=float(params.dt),
-            rho=float(params.rho),
-            mu=float(params.mu),
-            obstacle_dilate_iters=1,
-            u_faces=u_prev,
-            v_faces=v_prev,
-            params=params,
-            yc=yc,
-        )
+        uc, vc = faces_to_centers(u, v)
+        Uc[save_idx, ..., 0] = uc.astype(np.float32)
+        Uc[save_idx, ..., 1] = vc.astype(np.float32)
+        Pc[save_idx] = p.astype(np.float32)
+        U_faces[save_idx] = u.astype(np.float32)
+        V_faces[save_idx] = v.astype(np.float32)
 
-        mterms_accum += mterms
-        bucket_count += 1
+        if params.save_div:
+            d = div_mac(u, v, dx, dy).astype(np.float32)
+            d[mask_c] = 0.0
+            Div[save_idx] = d
 
-        u, v, p = u_new, v_new, p_new
+        if last_proj_idx_this_frame >= 0:
+            diag_is_saved_frame[last_proj_idx_this_frame] = 1
+            diag_saved_frame_index[last_proj_idx_this_frame] = save_idx
 
-        if ((t + 1) % stride) == 0:
-            mterms_out[save_idx - 1] = (mterms_accum / bucket_count).astype(np.float32)
-
-            uc, vc = faces_to_centers(u, v)
-            Uc[save_idx, ..., 0] = uc.astype(np.float32)
-            Uc[save_idx, ..., 1] = vc.astype(np.float32)
-            Pc[save_idx] = p.astype(np.float32)
-
-            if params.save_div:
-                d = div_mac(u, v, dx, dy).astype(np.float32)
-                d[mask_c] = 0.0
-                Div[save_idx] = d
-
-            save_idx += 1
-            mterms_accum.fill(0.0)
-            bucket_count = 0
-
+        save_idx += 1
+        
     if save_idx != n_save:
         raise RuntimeError(
-            f"Expected to save {n_save} frames, but saved {save_idx}. "
-            "Use steps as a multiple of save_stride for clean datasets."
+            f"Expected to save {n_save} frames, but saved {save_idx}."
         )
 
-    if bucket_count != 0:
-        raise RuntimeError("Internal error: non-empty momentum bucket at end of run.")
+    if proj_idx != total_proj_calls:
+        raise RuntimeError(
+            f"Expected {total_proj_calls} projection diagnostics, got {proj_idx}"
+        )
+    dt_base = float(params.dt)
+    dt_frame = dt_base * stride
 
-    # Flux diagnostics at the end
     inflow_flux = float(np.sum(u[:, 0]) * dy)
     outflow_flux = float(np.sum(u[:, -1]) * dy)
 
-    # Obstacle-centric coords
     cx = float(params.obstacle_cx)
     cy = float(params.obstacle_cy)
     x_rel = (xc - cx).astype(np.float32)
     y_rel = (yc - cy).astype(np.float32)
-
-    dt_base = float(params.dt)
-    dt_frame = dt_base * stride
-
-    if mterms_out.size > 0 and (not np.isfinite(mterms_out).all()):
-        raise ValueError("solver mterms_out contains NaN/inf")
 
     out: Dict[str, np.ndarray] = {
         "x": x_rel,
@@ -656,14 +753,34 @@ def run_simulation(params: NSParamsMAC) -> Dict[str, np.ndarray]:
         "save_stride": np.int32(stride),
         "rho": np.float32(params.rho),
         "mu": np.float32(params.mu),
-        "u": Uc,
-        "p": Pc,
-        "mterms": mterms_out,
+
+        # center observation fields
+        "u": Uc,                        # (T_obs, ny, nx, 2)
+        "p": Pc,                        # (T_obs, ny, nx)
+
+        # exact replay fields
+        "u_faces": U_faces,             # (T_obs, ny, nx+1)
+        "v_faces": V_faces,             # (T_obs, ny+1, nx)
+
+        # true learnable target
+        "force": force_true.astype(np.float32),       # backward-compatible name
+        "force_true": force_true.astype(np.float32),  # explicit name
+
         "div": Div,
         "mask": mask_c.astype(np.uint8),
         "sdf": sdf.astype(np.float32),
         "obstacle_center": np.array([cx, cy], dtype=np.float32),
         "flux_end": np.array([inflow_flux, outflow_flux], dtype=np.float64),
+        "force_mode": np.array(params.force_mode),
+        
+        "diag_proj_phi_abs_max": diag_phi_abs_max,
+        "diag_proj_phi_abs_p99": diag_phi_abs_p99,
+        "diag_proj_div_star_abs_max": diag_div_star_abs_max,
+        "diag_proj_div_star_abs_p99": diag_div_star_abs_p99,
+        "diag_proj_div_post_abs_max": diag_div_post_abs_max,
+        "diag_proj_div_post_abs_p99": diag_div_post_abs_p99,
+        "diag_proj_is_saved_frame": diag_is_saved_frame,
+        "diag_proj_saved_frame_index": diag_saved_frame_index,
     }
 
     return out

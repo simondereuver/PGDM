@@ -1,173 +1,368 @@
+"""
+Torch-native MAC face unpacking helpers and packed-face physics loss for NS equations.
+
+Used by train_ldm_ns.py through the physics_loss_fn(x0_hat, cond, aux=...) hook.
+"""
+
 import torch
 import torch.nn.functional as F
-from torch.amp import autocast
+from typing import Dict, Tuple, Optional
 
 
-def _dilate_mask(mask: torch.Tensor, iters: int) -> torch.Tensor:
+def unpack_packed_face_tensor(
+    x_packed: torch.Tensor, H: int, W: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    mask: (B,1,H,W) in [0,1], where 1 means obstacle/solid.
+    Unpack a packed face tensor into u and v face components.
+
+    Args:
+        x_packed: shape (B, 2, T, Hp, Wp) packed velocity tensor
+                  channel 0: u_faces stored in [0:H, 0:W+1]
+                  channel 1: v_faces stored in [0:H+1, 0:W]
+        H: physical height (number of center cells in y)
+        W: physical width (number of center cells in x)
+
+    Returns:
+        u_faces: shape (B, T, H, W+1) - u-component horizontal face velocities
+        v_faces: shape (B, T, H+1, W) - v-component vertical face velocities
     """
-    out = mask.float().clamp(0.0, 1.0)
-    n = max(0, int(iters))
-    for _ in range(n):
-        out = F.max_pool2d(out, kernel_size=3, stride=1, padding=1)
-    return out.clamp(0.0, 1.0)
+    assert x_packed.shape[1] == 2, f"Expected 2 channels, got {x_packed.shape[1]}"
+    B, _, T, Hp, Wp = x_packed.shape
+
+    # Channel 0: u_faces stored in [0:H, 0:W+1]
+    u_faces = x_packed[:, 0, :, :H, : W + 1]  # (B, T, H, W+1)
+
+    # Channel 1: v_faces stored in [0:H+1, 0:W]
+    v_faces = x_packed[:, 1, :, : H + 1, :W]  # (B, T, H+1, W)
+
+    return u_faces, v_faces
 
 
-def _spectral_hf_loss(f: torch.Tensor) -> torch.Tensor:
+def center_mask_to_face_solid_masks_torch(mask_c: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    f: (B,2,T,H,W) in physical units.
-    Penalize high spatial frequencies via weighted rFFT energy.
+    Convert center obstacle mask to face solid masks.
+
+    Packing logic:
+      - Interior faces (not on domain boundary) are solid if either adjacent center is solid
+      - Boundary faces inherit solidity from adjacent center cell
+
+    Args:
+        mask_c: center obstacle mask, shape (B, 1, H, W) or (B, H, W)
+                mask_c[..., i, j] = 1.0 if cell (i, j) is solid, 0 if fluid
+
+    Returns:
+        solid_u: shape (B, H, W+1) bool mask for u-faces (True = solid)
+        solid_v: shape (B, H+1, W) bool mask for v-faces (True = solid)
     """
-    B, C, T, H, W = f.shape
-    ff = torch.fft.rfft2(f, dim=(-2, -1), norm="ortho")
-    power = ff.real.pow(2) + ff.imag.pow(2)
+    # Normalize to (B, H, W)
+    if mask_c.ndim == 4:
+        mask_c = mask_c.squeeze(1)
 
-    fy = torch.fft.fftfreq(H, d=1.0, device=f.device, dtype=f.dtype).abs().view(1, 1, 1, H, 1)
-    fx = torch.fft.rfftfreq(W, d=1.0, device=f.device, dtype=f.dtype).abs().view(1, 1, 1, 1, W // 2 + 1)
-    w = torch.sqrt(fx * fx + fy * fy)
-    w = w / w.amax().clamp_min(1e-12)
+    assert mask_c.ndim == 3, f"Expected shape (B, H, W), got {mask_c.shape}"
+    B, H, W = mask_c.shape
 
-    return (w * power).mean()
+    # Convert to bool: > 0.5 means solid
+    is_solid = mask_c > 0.5  # (B, H, W)
+
+    # solid_u: (B, H, W+1)
+    # u-faces separate centers along x-axis
+    # u_faces[:, i, 0] is left boundary (inherits center[i, 0])
+    # u_faces[:, i, j] for j in [1, W-1] are interior (OR of adjacent centers)
+    # u_faces[:, i, W] is right boundary (inherits center[i, W-1])
+    solid_u = torch.zeros(B, H, W + 1, dtype=torch.bool, device=mask_c.device)
+    solid_u[:, :, 0] = is_solid[:, :, 0]  # Left boundary
+
+    for j in range(1, W):
+        solid_u[:, :, j] = is_solid[:, :, j - 1] | is_solid[:, :, j]  # Interior: OR
+
+    solid_u[:, :, W] = is_solid[:, :, W - 1]  # Right boundary
+
+    # solid_v: (B, H+1, W)
+    # v-faces separate centers along y-axis
+    # v_faces[:, 0, j] is top boundary (inherits center[0, j])
+    # v_faces[:, i, j] for i in [1, H-1] are interior (OR of adjacent centers)
+    # v_faces[:, H, j] is bottom boundary (inherits center[H-1, j])
+    solid_v = torch.zeros(B, H + 1, W, dtype=torch.bool, device=mask_c.device)
+    solid_v[:, 0, :] = is_solid[:, 0, :]  # Top boundary
+
+    for i in range(1, H):
+        solid_v[:, i, :] = is_solid[:, i - 1, :] | is_solid[:, i, :]  # Interior: OR
+
+    solid_v[:, H, :] = is_solid[:, H - 1, :]  # Bottom boundary
+
+    return solid_u, solid_v
 
 
-def _smoothness_l2(f: torch.Tensor) -> torch.Tensor:
+def div_mac_torch(u_faces: torch.Tensor, v_faces: torch.Tensor, dx: float, dy: float) -> torch.Tensor:
     """
-    f: (B,2,T,H,W)
+    Compute MAC divergence on a staggered grid.
+
+    Divergence at cell center (i, j):
+      div = du/dx + dv/dy
+      where du/dx = (u_right - u_left) / dx
+            dv/dy = (v_bottom - v_top) / dy
+
+    Args:
+        u_faces: shape (B, T, H, W+1) - horizontal velocity on u-faces
+        v_faces: shape (B, T, H+1, W) - vertical velocity on v-faces
+        dx: grid spacing in x
+        dy: grid spacing in y
+
+    Returns:
+        div: shape (B, T, H, W) - divergence at center points
     """
-    dx = f[..., :, 1:] - f[..., :, :-1]
-    dy = f[..., 1:, :] - f[..., :-1, :]
-    return dx.pow(2).mean() + dy.pow(2).mean()
+    B, T, H, W_plus_1 = u_faces.shape
+    W = W_plus_1 - 1
+
+    # du/dx: difference of u across x at each center
+    # u_faces[:, :, i, j] and u_faces[:, :, i, j+1] surround center[:, i, j]
+    du_dx = (u_faces[:, :, :, 1:] - u_faces[:, :, :, :-1]) / dx  # (B, T, H, W)
+
+    # dv/dy: difference of v across y at each center
+    # v_faces[:, :, i, j] and v_faces[:, :, i+1, j] surround center[:, i, j]
+    dv_dy = (v_faces[:, :, 1:, :] - v_faces[:, :, :-1, :]) / dy  # (B, T, H, W)
+
+    div = du_dx + dv_dy  # (B, T, H, W)
+
+    return div
 
 
-def _masked_mean(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    num = (x * w).sum()
-    den = w.sum().clamp_min(1.0)
-    return num / den
+def ns_face_physics_losses_from_packed(
+    x_packed: torch.Tensor,
+    center_mask: torch.Tensor,
+    inflow_map: torch.Tensor,
+    dx: float,
+    dy: float,
+    wall_weight: float = 1.0,
+    inflow_weight: float = 1.0,
+    solid_weight: float = 1.0,
+    div_weight: float = 1.0,
+) -> Dict[str, torch.Tensor]:
+    """
+    Compute NS physics losses from a packed face tensor.
+
+    Args:
+        x_packed: shape (B, 2, T, Hp, Wp) - packed velocity faces in physical units
+        center_mask: shape (B, 1, H, W) or (B, H, W) - center obstacle mask
+        inflow_map: shape (B, 1, H, W) or (B, H, W) - inflow velocity specification at left boundary
+        dx: grid spacing in x
+        dy: grid spacing in y
+        wall_weight: weight for wall BC loss (top/bottom no-slip)
+        inflow_weight: weight for inflow BC loss (left boundary)
+        solid_weight: weight for solid face loss (no penetration in obstacle)
+        div_weight: weight for divergence loss (continuity)
+
+    Returns:
+        dict with scalar loss components:
+          "div_loss": divergence MSE on fluid cells
+          "solid_loss": squared velocity on solid faces
+          "wall_loss": squared velocity at top/bottom walls (no-slip)
+          "inflow_loss": deviation from inflow profile at left boundary
+          "total_loss": weighted sum of all losses
+    """
+    # Normalize center_mask and inflow_map to (B, H, W)
+    if center_mask.ndim == 4:
+        center_mask = center_mask.squeeze(1)
+    if inflow_map.ndim == 4:
+        inflow_map = inflow_map.squeeze(1)
+
+    assert center_mask.ndim == 3, f"Expected center_mask (B, H, W), got {center_mask.shape}"
+    assert inflow_map.ndim == 3, f"Expected inflow_map (B, H, W), got {inflow_map.shape}"
+
+    B, H, W = center_mask.shape
+
+    # Unpack velocity fields
+    u_faces, v_faces = unpack_packed_face_tensor(x_packed, H, W)
+    # u_faces: (B, T, H, W+1)
+    # v_faces: (B, T, H+1, W)
+    T = u_faces.shape[1]
+
+    # Get solid masks
+    solid_u, solid_v = center_mask_to_face_solid_masks_torch(center_mask.unsqueeze(1))
+    # solid_u: (B, H, W+1) bool
+    # solid_v: (B, H+1, W) bool
+
+    # Create fluid mask at centers (inverse of center_mask)
+    fluid_mask = center_mask < 0.5  # (B, H, W) bool
+
+    # ========== DIVERGENCE LOSS ==========
+    # Only on fluid cells (continuity constraint)
+    div = div_mac_torch(u_faces, v_faces, dx, dy)  # (B, T, H, W)
+    div_loss_per_point = div ** 2
+
+    # Broadcast fluid_mask to (B, T, H, W) and mask
+    fluid_mask_expanded = fluid_mask.unsqueeze(1).expand(B, T, H, W)  # (B, T, H, W)
+    div_loss = (div_loss_per_point * fluid_mask_expanded).mean()
+
+    # ========== SOLID FACE LOSS ==========
+    # Penalize squared velocity on solid faces (no penetration)
+    solid_u_expanded = solid_u.unsqueeze(1).expand(B, T, H, W + 1)  # (B, T, H, W+1)
+    solid_v_expanded = solid_v.unsqueeze(1).expand(B, T, H + 1, W)  # (B, T, H+1, W)
+
+    solid_loss_u = (u_faces ** 2 * solid_u_expanded).mean()
+    solid_loss_v = (v_faces ** 2 * solid_v_expanded).mean()
+    solid_loss = solid_loss_u + solid_loss_v
+
+    # ========== WALL BC LOSS (no-slip at top/bottom) ==========
+    # Top and bottom rows of domain should have zero velocity
+    wall_loss_u = (u_faces[:, :, 0, :] ** 2).mean() + (u_faces[:, :, -1, :] ** 2).mean()
+    wall_loss_v = (v_faces[:, :, 0, :] ** 2).mean() + (v_faces[:, :, -1, :] ** 2).mean()
+    wall_loss = wall_loss_u + wall_loss_v
+
+    # ========== INFLOW BC LOSS ==========
+    # Left boundary: u should match inflow profile, v should be zero
+    # u_faces[:, :, :, 0] is left boundary u (shape B, T, H)
+    # v_faces[:, :, :, 0] is left boundary v (shape B, T, H+1)
+
+    u_left = u_faces[:, :, :, 0]  # (B, T, H)
+    inflow_u_target = inflow_map.unsqueeze(1).expand(B, T, H)  # (B, T, H)
+    inflow_loss_u = ((u_left - inflow_u_target) ** 2).mean()
+
+    v_left = v_faces[:, :, :, 0]  # (B, T, H+1)
+    inflow_loss_v = (v_left ** 2).mean()
+
+    inflow_loss = inflow_loss_u + inflow_loss_v
+
+    # ========== TOTAL LOSS ==========
+    total_loss = (
+        div_weight * div_loss
+        + solid_weight * solid_loss
+        + wall_weight * wall_loss
+        + inflow_weight * inflow_loss
+    )
+
+    return {
+        "div_loss": div_loss,
+        "solid_loss": solid_loss,
+        "wall_loss": wall_loss,
+        "inflow_loss": inflow_loss,
+        "total_loss": total_loss,
+    }
 
 
-def ns_force_guidance_loss(
-    decoder,
-    unnorm_latent_fn,
-    inv_transform_fn,
+def make_ns_face_physics_loss_fn(
+    dx: float,
+    dy: float,
     *,
-    w_bc: float = 1.0,
-    w_spec: float = 0.1,
-    w_smooth: float = 0.0,
-    w_div: float = 0.0,
-    obstacle_dilate: int = 2,
-    sigma_phys_max: float = 1.0,
-    ignore_t0: bool = True,
-    decode_fp32: bool = True,
-    debug_nan: bool = True,
-    dx: float | None = None,
-    dy: float | None = None,
+    wall_weight: float = 1.0,
+    inflow_weight: float = 1.0,
+    solid_weight: float = 1.0,
+    div_weight: float = 1.0,
 ):
     """
-    Returns physics_loss_fn(z_hat_n, cond, aux=None) -> scalar.
+    Create a physics loss function compatible with the training hook.
 
-    cond["maps"]: (B,Cc,H,W), channel 0 is solid obstacle mask (1=solid).
-    aux["sigma"]: (B,), used for low-sigma gating.
+    Args:
+        dx: grid spacing in x
+        dy: grid spacing in y
+        wall_weight: weight for wall BC loss
+        inflow_weight: weight for inflow BC loss
+        solid_weight: weight for solid face loss
+        div_weight: weight for divergence loss
+
+    Returns:
+        physics_loss_fn(x0_hat, cond, aux=None) -> scalar loss tensor
+          Compatible with: physics_loss_fn(x0_hat, cond, aux=None)
     """
 
-    sigma_phys_max = float(sigma_phys_max)
+    def physics_loss_fn(
+        x0_hat: torch.Tensor, cond: dict, aux: Optional[dict] = None
+    ) -> torch.Tensor:
+        """
+        Compute physics loss expected by training hook.
 
-    def physics_loss_fn(z_hat_n: torch.Tensor, cond: dict, aux: dict | None = None) -> torch.Tensor:
-        if cond is None or "maps" not in cond:
-            return z_hat_n.new_zeros(())
+        Args:
+            x0_hat: predicted x0, shape (B, 2, T, Hp, Wp) in physical units (m/s)
+            cond: conditioning dict with "maps" key
+                  cond["maps"] shape (B, Cc, H, W) where:
+                    channel 0: center obstacle mask
+                    channel 2: inflow map (u-velocity profile at left boundary)
+            aux: optional auxiliary data (unused)
 
-        maps = cond["maps"].float()
-        mask = maps[:, 0:1].clamp(0.0, 1.0)
-        band = _dilate_mask(mask, obstacle_dilate)
-        fluid = (1.0 - band).clamp(0.0, 1.0)
+        Returns:
+            scalar loss value
+        """
+        maps = cond["maps"]  # (B, Cc, H, W)
+        center_mask = maps[:, 0:1, :, :]  # (B, 1, H, W)
+        inflow_map = maps[:, 2:3, :, :]  # (B, 1, H, W)
 
-        z_raw = unnorm_latent_fn(z_hat_n)
-
-        dev_type = "cuda" if z_hat_n.is_cuda else "cpu"
-        if decode_fp32:
-            with autocast(device_type=dev_type, enabled=False):
-                f_trans = decoder(z_raw.float())
-        else:
-            f_trans = decoder(z_raw)
-
-        f_trans = f_trans[:, :2].float()
-        f_phys = inv_transform_fn(f_trans).float()
-
-        fx = f_phys[:, 0]
-        fy = f_phys[:, 1]
-
-        if ignore_t0 and fx.shape[1] > 1:
-            fx = fx[:, 1:]
-            fy = fy[:, 1:]
-            f_phys = f_phys[:, :, 1:]
-
-        band_t = band[:, 0].unsqueeze(1).expand(-1, fx.shape[1], -1, -1)    # (B,T,H,W)
-        fluid_t = fluid[:, 0].unsqueeze(1).expand(-1, fx.shape[1], -1, -1)  # (B,T,H,W)
-
-        l_bc = _masked_mean(fx.pow(2) + fy.pow(2), band_t)
-        l_spec = _spectral_hf_loss(f_phys)
-
-        if w_smooth > 0.0:
-            l_smooth = _smoothness_l2(f_phys)
-        else:
-            l_smooth = z_hat_n.new_zeros(())
-
-        if w_div > 0.0:
-            _, _, _, H, W = f_phys.shape
-            dx_val = float(dx) if dx is not None else (4.0 / float(W))
-            dy_val = float(dy) if dy is not None else (1.0 / float(H))
-
-            dfx_dx = (fx[:, :, :, 1:] - fx[:, :, :, :-1]) / dx_val
-            dfy_dy = (fy[:, :, 1:, :] - fy[:, :, :-1, :]) / dy_val
-            divf = dfx_dx[:, :, :-1, :] + dfy_dy[:, :, :, :-1]
-
-            fluid_div = fluid_t[:, :, :-1, :-1]
-            l_div = _masked_mean(divf.pow(2), fluid_div)
-        else:
-            l_div = z_hat_n.new_zeros(())
-
-        total = (
-            float(w_bc) * l_bc
-            + float(w_spec) * l_spec
-            + float(w_smooth) * l_smooth
-            + float(w_div) * l_div
+        losses = ns_face_physics_losses_from_packed(
+            x0_hat,
+            center_mask,
+            inflow_map,
+            dx,
+            dy,
+            wall_weight=wall_weight,
+            inflow_weight=inflow_weight,
+            solid_weight=solid_weight,
+            div_weight=div_weight,
         )
 
-        gate = z_hat_n.new_tensor(1.0)
-        if aux is not None and isinstance(aux, dict) and ("sigma" in aux) and (aux["sigma"] is not None):
-            sigma = aux["sigma"]
-            gate = (sigma <= sigma_phys_max).float().mean()
-
-        out = total * gate
-
-        if debug_nan:
-            tensors = {
-                "bc": l_bc,
-                "spec": l_spec,
-                "smooth": l_smooth,
-                "div": l_div,
-                "gate": gate,
-                "total": total,
-                "out": out,
-            }
-            bad = {k: v for k, v in tensors.items() if not torch.isfinite(v).all()}
-            if bad:
-                step = None
-                if aux is not None and isinstance(aux, dict):
-                    step = aux.get("global_step", None)
-                msg = (
-                    "NS physics loss produced non-finite value"
-                    f" at global_step={step}: "
-                    f"bc={float(l_bc.detach().cpu())}, "
-                    f"spec={float(l_spec.detach().cpu())}, "
-                    f"smooth={float(l_smooth.detach().cpu())}, "
-                    f"div={float(l_div.detach().cpu())}, "
-                    f"gate={float(gate.detach().cpu())}, "
-                    f"total={float(total.detach().cpu())}, "
-                    f"out={float(out.detach().cpu())}"
-                )
-                raise RuntimeError(msg)
-
-        return out
+        return losses["total_loss"]
 
     return physics_loss_fn
+
+
+if __name__ == "__main__":
+    # Self-check with fake tensors
+    B, T, H, W = 2, 3, 4, 5
+    Hp, Wp = H, W
+
+    print("Testing NS face physics loss components...\n")
+
+    # Test 1: unpack_packed_face_tensor
+    x_packed = torch.randn(B, 2, T, Hp, Wp)
+    u_faces, v_faces = unpack_packed_face_tensor(x_packed, H, W)
+    assert u_faces.shape == (B, T, H, W + 1), f"u_faces shape mismatch: {u_faces.shape}"
+    assert v_faces.shape == (B, T, H + 1, W), f"v_faces shape mismatch: {v_faces.shape}"
+    print("✓ unpack_packed_face_tensor: OK")
+
+    # Test 2: center_mask_to_face_solid_masks_torch
+    center_mask = torch.randint(0, 2, (B, H, W), dtype=torch.float32)
+    inflow_map = torch.rand(B, H)
+
+    solid_u, solid_v = center_mask_to_face_solid_masks_torch(center_mask.unsqueeze(1))
+    assert solid_u.shape == (B, H, W + 1), f"solid_u shape mismatch: {solid_u.shape}"
+    assert solid_v.shape == (B, H + 1, W), f"solid_v shape mismatch: {solid_v.shape}"
+    print("✓ center_mask_to_face_solid_masks_torch: OK")
+
+    # Test 3: div_mac_torch
+    div = div_mac_torch(u_faces, v_faces, dx=1.0, dy=1.0)
+    assert div.shape == (B, T, H, W), f"div shape mismatch: {div.shape}"
+    print("✓ div_mac_torch: OK")
+
+    # Test 4: ns_face_physics_losses_from_packed
+    losses = ns_face_physics_losses_from_packed(
+        x_packed,
+        center_mask.unsqueeze(1),
+        inflow_map.unsqueeze(1),
+        dx=1.0,
+        dy=1.0,
+    )
+    assert "total_loss" in losses
+    assert losses["total_loss"].dim() == 0, "total_loss should be scalar"
+    assert "div_loss" in losses
+    assert "solid_loss" in losses
+    assert "wall_loss" in losses
+    assert "inflow_loss" in losses
+    print("✓ ns_face_physics_losses_from_packed: OK")
+
+    # Test 5: make_ns_face_physics_loss_fn
+    physics_loss_fn = make_ns_face_physics_loss_fn(dx=1.0, dy=1.0)
+    Cc = 4
+    cond = {
+        "maps": torch.cat(
+            [
+                center_mask.unsqueeze(1),  # channel 0
+                torch.zeros(B, 1, H, W),  # channel 1
+                inflow_map.unsqueeze(1).expand(B, 1, -1, -1),  # channel 2
+                torch.zeros(B, 1, H, W),  # channel 3
+            ],
+            dim=1,
+        )
+    }
+    loss = physics_loss_fn(x_packed, cond)
+    assert loss.dim() == 0, "physics_loss_fn should return scalar"
+    print("✓ make_ns_face_physics_loss_fn: OK")
+
+    print("\n✓ All self-checks passed!")
