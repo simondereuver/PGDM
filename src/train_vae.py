@@ -231,17 +231,17 @@ def main():
 
     # Training
     batch_size = 64
-    num_workers = 0 if os.name == "nt" else 4
-    epochs = 150
+    num_workers = 0 if os.name == "nt" else 2
+    epochs = 100
     beta = 1e-4
     lr = 1e-4
 
     # -------------------
     # Load / generate data
     # -------------------
-    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, save_every=128)
+    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, save_every=128, include_T=True)
 
-    assert raw_flux.shape == (B, T, 2, H, W), f"unexpected raw_flux shape: {raw_flux.shape}"
+    assert raw_flux.shape == (B, T, 4, H, W), f"unexpected raw_flux shape: {raw_flux.shape}"
     assert raw_flux.dtype == np.float32, f"expected float32, got {raw_flux.dtype}"
 
     # -------------------
@@ -354,7 +354,7 @@ def main():
     # Model / optimizer
     # -------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
+    vae = VAE3D(latent_dim=64, in_ch=4, out_ch=4, base_ch=32, num_downsamples=2).to(device)
     optimizer = torch.optim.AdamW(vae.parameters(), lr=lr)
 
     use_cuda_amp = (device.type == "cuda")

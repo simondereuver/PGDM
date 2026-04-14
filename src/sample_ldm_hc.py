@@ -13,10 +13,11 @@ from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, colla
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
+from src.diffusion.conditioning import HCCondAdapter
 from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 from src.diffusion.diffusion import edm_heun_sampler
-from src.diffusion.conditioning import HCCondAdapter
+from src.corrector.flux_corrector import FluxCorrector3D, FluxCorrectorConfig
 
 # Helpers: checkpoint stuff
 def load_scaler_from_vae_ckpt(ckpt: dict) -> Tuple[FluxScaler, dict]:
@@ -117,13 +118,46 @@ def karras_sigmas(sigma_min: float, sigma_max: float, steps: int, rho: float, de
     inv_rho = 1.0 / rho
     sig = (sigma_max**inv_rho + ramp * (sigma_min**inv_rho - sigma_max**inv_rho)) ** rho
     return torch.cat([sig, sig.new_zeros(1)], dim=0)  # end at 0
+def apply_physical_corrector(
+    corrector: FluxCorrector3D | None,
+    flux_phys_np: np.ndarray,
+    cond: dict,
+    device: torch.device,
+) -> np.ndarray:
+    """
+    flux_phys_np: (T, 4, H, W) in physical units
+    returns:      (T, 4, H, W) corrected physical flux
+    """
+    if corrector is None:
+        return flux_phys_np
 
+    # corrector expects (B, C, T, H, W)
+    flux_t = torch.from_numpy(flux_phys_np).permute(1, 0, 2, 3).unsqueeze(0).to(device)
+
+    cond_corr = {
+        "maps": cond["maps"],
+        "vec": cond["vec"],
+    }
+
+    with torch.no_grad():
+        flux_corr_t = corrector(flux_t, cond_corr)
+
+    flux_corr_np = (
+        flux_corr_t[0]
+        .permute(1, 0, 2, 3)
+        .detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32)
+    )
+    return flux_corr_np
 
 # Main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dm_ckpt", type=str, required=True)
     ap.add_argument("--out_dir", type=str, default="")
+    ap.add_argument("--corrector_ckpt", type=str, default="", help="optional physical-space corrector checkpoint")
     ap.add_argument("--B", type=int, default=4096)
     ap.add_argument("--H", type=int, default=128)
     ap.add_argument("--W", type=int, default=128)
@@ -131,18 +165,29 @@ def main():
 
     ap.add_argument("--n", type=int, default=8, help="number of indices to sample")
     ap.add_argument("--seed", type=int, default=0)
-
+    ap.add_argument("--split_npz", type=str, default="", help="npz file containing train/val/test source indices")
+    ap.add_argument("--split_name", type=str, default="test", choices=["train", "val", "test"])
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--rho", type=float, default=7.0)
     ap.add_argument("--sigma_recon", type=float, default=1.0)
 
     args = ap.parse_args()
-
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("device:", device)
+        # optional physical-space corrector
+    corrector = None
+    if args.corrector_ckpt:
+        ckp = torch.load(args.corrector_ckpt, map_location="cpu", weights_only=False)
+        model_cfg = ckp["model_cfg"]
+        corrector = FluxCorrector3D(FluxCorrectorConfig(**model_cfg)).to(device)
+        corrector.load_state_dict(ckp["state_dict"], strict=True)
+        corrector.eval()
+        for p in corrector.parameters():
+            p.requires_grad_(False)
+        print("[corrector] loaded:", args.corrector_ckpt)
 
     #load DM checkpoint
     dm = torch.load(args.dm_ckpt, map_location="cpu", weights_only=False)
@@ -168,7 +213,7 @@ def main():
             eps=float(scaler_meta["flux_scaler_eps"]),
         )
 
-    vae = VAE3D(latent_dim=64, in_ch=2, out_ch=2, base_ch=32, num_downsamples=2).to(device)
+    vae = VAE3D(latent_dim=64, in_ch=4, out_ch=4, base_ch=32, num_downsamples=2).to(device)
     vae.load_state_dict(vae_raw["state_dict"])
     vae.eval()
     for p in vae.parameters():
@@ -176,7 +221,7 @@ def main():
 
     # ---- dataset (to get GT + cond) ----
     raw_flux, params_list = load_or_generate_heat_flux(
-        H=args.H, W=args.W, T=args.T, B=args.B, include_T=False, save_every=128, seed=0
+        H=args.H, W=args.W, T=args.T, B=args.B, include_T=False, save_every=1, seed=0
     )
 
     base_ds = LDMDataset(
@@ -190,9 +235,32 @@ def main():
     )
 
     # choose indices
-    all_idx = np.arange(len(base_ds))
+    all_idx = np.arange(len(base_ds))# choose indices
     rng = np.random.default_rng(int(args.seed))
-    pick = rng.choice(all_idx, size=int(args.n), replace=False).tolist()
+    
+    if args.split_npz:
+        if not os.path.exists(args.split_npz):
+            raise FileNotFoundError(f"Split file not found: {args.split_npz}")
+    
+        zsplit = np.load(args.split_npz)
+        if args.split_name not in zsplit:
+            raise KeyError(f"Split file {args.split_npz} does not contain key '{args.split_name}'")
+    
+        split_indices = np.asarray(zsplit[args.split_name], dtype=np.int64)
+    
+        if len(split_indices) == 0:
+            raise ValueError(f"Split '{args.split_name}' is empty in {args.split_npz}")
+        if int(args.n) > len(split_indices):
+            raise ValueError(
+                f"Requested n={args.n}, but split '{args.split_name}' only has {len(split_indices)} samples"
+            )
+    
+        pick = rng.choice(split_indices, size=int(args.n), replace=False).tolist()
+        print(f"[split] Sampling {len(pick)} sample(s) from '{args.split_name}' split")
+    else:
+        all_idx = np.arange(len(base_ds))
+        pick = rng.choice(all_idx, size=int(args.n), replace=False).tolist()
+        print("[split] No split file provided; sampling from full dataset")
 
     # build UNet (MUST match training config)
     H_lat = args.H // 4
@@ -212,6 +280,7 @@ def main():
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=8,
+        # FIX: Unet now requires an explicit conditioning adapter class.
         cond_adapter_cls=HCCondAdapter,
     ).to(device)
     edm_input_dims = tuple(dm.get("edm", {}).get("input_dims", (64, args.T, H_lat, W_lat)))
@@ -227,8 +296,7 @@ def main():
     sigma_min = float(dm["schedule"]["sigma_min"])
     sigma_max = float(dm["schedule"]["sigma_max"])
     sigmas_gen = karras_sigmas(sigma_min=sigma_min, sigma_max=sigma_max, steps=int(args.steps), rho=float(args.rho), device=device)
-
-    dt_saved = float(params_list[0].get("dt_saved", 1.0))
+    # FIX: keep schedule metadata consistent with the checkpoint values.
 
     manifest = {"items": []}
 
@@ -242,6 +310,8 @@ def main():
         return x0_flux_trans, cond
 
     for j, idx in enumerate(pick):
+        # FIX: dt_saved must come from the selected sample, not params_list[0].
+        dt_saved = float(params_list[idx].get("dt_saved", 1.0))
         x0_flux_trans, cond = get_one(idx)
 
         # encode GT to latent (raw) then normalize (what UNet was trained on)
@@ -263,16 +333,33 @@ def main():
 
         with torch.no_grad():
             flux_gen_trans = vae.decoder(z_gen_raw).float()
-
-        # save (T,2,H,W)
-        flux_gt_np = x0_flux_trans[0].permute(1, 0, 2, 3).detach().cpu().numpy().astype(np.float32)
-        flux_gen_np = flux_gen_trans[0].permute(1, 0, 2, 3).detach().cpu().numpy().astype(np.float32)
-
+        
+        flux_gt_trans_np = x0_flux_trans[0].permute(1, 0, 2, 3).detach().cpu().numpy().astype(np.float32)
+        flux_gen_trans_np = flux_gen_trans[0].permute(1, 0, 2, 3).detach().cpu().numpy().astype(np.float32)
+        
+        # invert scaling back to physical units
+        flux_gt_phys_np = scaler.inverse_np(flux_gt_trans_np)
+        flux_gen_phys_np = scaler.inverse_np(flux_gen_trans_np)
+        flux_gen_phys_corr_np = apply_physical_corrector(
+            corrector=corrector,
+            flux_phys_np=flux_gen_phys_np,
+            cond=cond,
+            device=device,
+        )
+        k_phys_np = cond["orig_k"][0, 0].detach().cpu().numpy().astype(np.float32)
+        source_phys_np = (
+            cond["orig_spower"][0, 0] * cond["blob_norm"][0, 0]
+        ).detach().cpu().numpy().astype(np.float32)
         out_gen = f"gen_idx{idx:05d}_{j:03d}.npz"
         np.savez_compressed(
             os.path.join(args.out_dir, out_gen),
-            flux_gt=flux_gt_np,
-            flux_pred=flux_gen_np,
+            flux_gt_trans=flux_gt_trans_np,
+            flux_pred_trans=flux_gen_trans_np,
+            flux_gt_phys=flux_gt_phys_np,
+            flux_pred_phys=flux_gen_phys_np,
+            flux_pred_phys_corrected=flux_gen_phys_corr_np,
+            k=k_phys_np,
+            source=source_phys_np,
             real_index=int(idx),
             dt_saved=float(dt_saved),
             mode="gen",
@@ -281,11 +368,12 @@ def main():
             rho=float(args.rho),
         )
         print("[save]", os.path.join(args.out_dir, out_gen))
+        # FIX: manifest should store the real sigma_max used during sampling.
         manifest["items"].append(
-            {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(2.0)}
+            {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(sigma_max)}
         )
 
-        #-
+        #
         # B) Recon sanity test: start from z0 + sigma*eps and denoise sigma->0
         sigma_recon = float(args.sigma_recon)
         sigmas_recon = karras_sigmas(sigma_min=sigma_min, sigma_max=sigma_recon, steps=int(args.steps), rho=float(args.rho), device=device)
@@ -309,7 +397,7 @@ def main():
         out_rec = f"recon_idx{idx:05d}_{j:03d}_sig{sigma_recon:g}.npz"
         np.savez_compressed(
             os.path.join(args.out_dir, out_rec),
-            flux_gt=flux_gt_np,
+            #flux_gt=flux_gt_np,
             flux_pred=flux_rec_np,
             real_index=int(idx),
             dt_saved=float(dt_saved),
