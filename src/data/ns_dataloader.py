@@ -105,12 +105,64 @@ def compute_channel_scales(raw: np.ndarray, mode: str = "std") -> np.ndarray:
 # Conditioning
 # ----------------------------
 
+def _get_range_from_params(
+    params: dict,
+    key: str,
+    default: tuple[float, float],
+) -> tuple[float, float]:
+    """
+    Read a [lo, hi] range from params metadata, with safe fallback.
+    """
+    v = params.get(key, None)
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        lo = float(v[0])
+        hi = float(v[1])
+    else:
+        lo = float(default[0])
+        hi = float(default[1])
+
+    if not np.isfinite(lo) or not np.isfinite(hi):
+        lo = float(default[0])
+        hi = float(default[1])
+
+    if hi < lo:
+        lo, hi = hi, lo
+
+    if hi <= lo:
+        hi = lo + 1e-12
+
+    return lo, hi
+
+
+def _norm01(
+    value: float,
+    lo: float,
+    hi: float,
+) -> float:
+    lo = float(lo)
+    hi = float(hi)
+    value = float(value)
+
+    if (not np.isfinite(lo)) or (not np.isfinite(hi)) or hi <= lo:
+        return 0.5
+
+    return float(np.clip((value - lo) / (hi - lo + 1e-12), 0.0, 1.0))
+
+
 def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -> dict:
     """
     mask,sdf: (1,H,W) numpy arrays for this sample.
+
     Returns dict with:
       maps: (Cc,H,W) torch
-      vec:  (D,) torch
+      vec:  (3,) torch = [nu_norm, u_in_norm, obstacle_size_norm]
+
+    Notes:
+    - rho is assumed fixed globally, so it is NOT included in the conditioning vector.
+    - nu is the physically relevant coefficient multiplying the Laplacian term in the PDE.
+    - This method prefers explicit metadata such as:
+        sampled_nu, sampled_mu, sampled_rho, re_range, u_in_range, radius_range
+      but also falls back safely to mu/rho and default regime ranges.
     """
     mask_t = torch.from_numpy(mask.astype(np.float32))  # (1,H,W)
 
@@ -119,11 +171,11 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
 
     lx = float(params.get("lx", 4.0))
     ly = float(params.get("ly", 1.0))
-    obstacle_kind = str(params.get("obstacle_kind", "circle"))
+    obstacle_kind = str(params.get("obstacle_kind", "circle")).lower()
 
-    # -------------------------
+    # -------------------------------------------------
     # SDF normalization
-    # -------------------------
+    # -------------------------------------------------
     if obstacle_kind == "circle":
         radius = float(params.get("obstacle_radius", 0.09))
         sdf_scale = max(2.0 * radius, 1e-12)
@@ -135,32 +187,34 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
 
     sdf_t = torch.from_numpy(np.clip(sdf_np / sdf_scale, -1.0, 1.0))
 
-    # -------------------------
+    # -------------------------------------------------
     # Inflow map
-    # -------------------------
-    inflow_type = str(params.get("inflow_type", "poiseuille"))
+    # -------------------------------------------------
+    inflow_type = str(params.get("inflow_type", "poiseuille")).lower()
     u_in_max = float(params.get("u_in_max", 1.0))
 
-    dy = ly / float(H)
-    y = (torch.arange(H, dtype=torch.float32) + 0.5) * float(dy)
+    dy_phys = ly / float(H)
+    y = (torch.arange(H, dtype=torch.float32) + 0.5) * float(dy_phys)
     y = y.view(H, 1)
 
     if inflow_type == "uniform":
         prof = torch.full((H, 1), u_in_max, dtype=torch.float32)
     else:
-        prof = (4.0 * u_in_max * y * (float(ly) - y) / (float(ly) * float(ly) + 1e-12)).float()
+        prof = (
+            4.0 * u_in_max * y * (float(ly) - y) / (float(ly) * float(ly) + 1e-12)
+        ).float()
 
     inflow_map = prof.repeat(1, W).unsqueeze(0)  # (1,H,W)
 
-    # -------------------------
+    # -------------------------------------------------
     # Relative coordinate maps
-    # -------------------------
+    # -------------------------------------------------
     cx = float(params.get("obstacle_cx", 1.0))
     cy = float(params.get("obstacle_cy", 0.5))
-    dx = lx / float(W)
+    dx_phys = lx / float(W)
 
-    xs = (torch.arange(W, dtype=torch.float32) + 0.5) * float(dx)
-    ys = (torch.arange(H, dtype=torch.float32) + 0.5) * float(dy)
+    xs = (torch.arange(W, dtype=torch.float32) + 0.5) * float(dx_phys)
+    ys = (torch.arange(H, dtype=torch.float32) + 0.5) * float(dy_phys)
     Y, X = torch.meshgrid(ys, xs, indexing="ij")
 
     x_rel = ((X - cx) / (lx + 1e-12)).unsqueeze(0)
@@ -168,31 +222,67 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
 
     maps = torch.cat([mask_t, sdf_t, inflow_map, x_rel, y_rel], dim=0).float()
 
-    # -------------------------
+    # -------------------------------------------------
     # Conditioning vector
-    # Main experiment = fixed mu, varying u_in and radius
-    # -------------------------
-    mu = float(params.get("mu", 1.0e-3))
-    MU_MIN, MU_MAX = 5.0e-4, 2.0e-3
-    mu_norm = float(np.clip((mu - MU_MIN) / (MU_MAX - MU_MIN + 1e-12), 0.0, 1.0))
+    # vec = [nu_norm, u_in_norm, obstacle_size_norm]
+    # -------------------------------------------------
 
-    UIN_MIN, UIN_MAX = 0.55, 0.90
-    u_in_norm = float(np.clip((u_in_max - UIN_MIN) / (UIN_MAX - UIN_MIN + 1e-12), 0.0, 1.0))
+    # Fixed-rho setup: use nu = mu / rho as the physically correct x3 coefficient.
+    rho = float(
+        params.get(
+            "sampled_rho",
+            params.get("rho", 1.0),
+        )
+    )
+    mu = float(
+        params.get(
+            "sampled_mu",
+            params.get("mu", 1.0e-3),
+        )
+    )
 
+    nu = params.get("sampled_nu", None)
+    if nu is None:
+        nu = mu / max(rho, 1e-12)
+    nu = float(nu)
+
+    # Stored regime ranges from dataset metadata, with safe fallbacks.
+    u_in_lo, u_in_hi = _get_range_from_params(params, "u_in_range", (0.55, 0.90))
+    re_lo, re_hi = _get_range_from_params(params, "re_range", (80.0, 250.0))
+
+    # Obstacle-size normalization + nu-range derivation from regime ranges.
     if obstacle_kind == "circle":
         radius = float(params.get("obstacle_radius", 0.09))
-        R_MIN, R_MAX = 0.075, 0.105
-        obstacle_size_norm = float(np.clip((radius - R_MIN) / (R_MAX - R_MIN + 1e-12), 0.0, 1.0))
+        r_lo, r_hi = _get_range_from_params(params, "radius_range", (0.075, 0.105))
+        obstacle_size_norm = _norm01(radius, r_lo, r_hi)
+
+        # For circle: L_ref = 2r, so nu = U * (2r) / Re
+        nu_lo = u_in_lo * (2.0 * r_lo) / max(re_hi, 1e-12)
+        nu_hi = u_in_hi * (2.0 * r_hi) / max(re_lo, 1e-12)
+
     elif obstacle_kind == "airfoil_naca4":
         chord = float(params.get("obstacle_chord", 0.25))
-        C_MIN, C_MAX = 0.15, 0.35
-        obstacle_size_norm = float(np.clip((chord - C_MIN) / (C_MAX - C_MIN + 1e-12), 0.0, 1.0))
+        c_lo, c_hi = _get_range_from_params(params, "chord_range", (0.15, 0.35))
+        obstacle_size_norm = _norm01(chord, c_lo, c_hi)
+
+        # For airfoil: L_ref = chord, so nu = U * chord / Re
+        nu_lo = u_in_lo * c_lo / max(re_hi, 1e-12)
+        nu_hi = u_in_hi * c_hi / max(re_lo, 1e-12)
+
     else:
         obstacle_size_norm = 0.5
+        # Fallback broad band for unknown obstacle families.
+        nu_lo, nu_hi = _get_range_from_params(params, "nu_range", (5.0e-4, 2.0e-3))
+
+    if nu_hi < nu_lo:
+        nu_lo, nu_hi = nu_hi, nu_lo
+
+    nu_norm = _norm01(nu, nu_lo, nu_hi)
+    u_in_norm = _norm01(u_in_max, u_in_lo, u_in_hi)
 
     vec = torch.tensor(
-        [mu_norm, u_in_norm, obstacle_size_norm],
-        dtype=torch.float32
+        [nu_norm, u_in_norm, obstacle_size_norm],
+        dtype=torch.float32,
     )
 
     return {"maps": maps, "vec": vec}

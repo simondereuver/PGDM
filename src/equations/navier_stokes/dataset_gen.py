@@ -11,22 +11,18 @@ from .solver import run_simulation
 # Main fixed-nu regime for DM+SR for MAIN EXPERIMENT
 # --------------------------------------------------
 FIXED_RHO = 1.0
-FIXED_MU = 1.0e-3          # => fixed nu since rho=1
-U_IN_RANGE = (0.55, 0.90)  # moderate inflow range
-R_RANGE = (0.075, 0.105)   # moderate circle radius range
+U_IN_RANGE = (0.55, 0.90)
+R_RANGE = (0.075, 0.105)
+RE_RANGE = (80.0, 250.0)   # example stable band
 LX = 4.0
 LY = 1.0
 
 def sample_ns_params(rng: np.random.Generator, *, nx: int, ny: int) -> NSParamsMAC:
     rho = FIXED_RHO
-    mu_target = FIXED_MU
 
     u_in = float(rng.uniform(*U_IN_RANGE))
     r = float(rng.uniform(*R_RANGE))
-
-    # Keep mu fixed, vary Re consistently with u_in and obstacle size.
-    # For a cylinder-like characteristic length D = 2r:
-    Re = float(rho * u_in * (2.0 * r) / mu_target)
+    Re = float(rng.uniform(*RE_RANGE))   # sample Re directly
 
     params = NSParamsMAC(
         nx=nx,
@@ -44,7 +40,7 @@ def sample_ns_params(rng: np.random.Generator, *, nx: int, ny: int) -> NSParamsM
         obstacle_cy=0.5,
         obstacle_aoa_deg=0.0,
         u_in_max=u_in,
-        Re=Re,
+        Re=Re,                 # this now gives variable mu/nu
         raise_on_cfl=False,
         save_div=False,
         force_mode="none",
@@ -165,11 +161,14 @@ def generate_ns_dataset_chunk(
             "u_face_shape": [int(T_obs), int(ny), int(nx + 1)],
             "v_face_shape": [int(T_obs), int(ny + 1), int(nx)],
         }
-        meta["regime_name"] = "fixed_mu_circle_main"
-        meta["mu_target"] = float(FIXED_MU)
-        meta["nu_target"] = float(FIXED_MU / FIXED_RHO)
+        meta["regime_name"] = "variable_nu_circle_main"
+        meta["re_range"] = [float(RE_RANGE[0]), float(RE_RANGE[1])]
+        meta["sampled_re"] = float(params.Re) if params.Re is not None else None
+        meta["sampled_mu"] = float(params.mu)
+        meta["sampled_nu"] = float(params.mu / params.rho)
         meta["u_in_range"] = [float(U_IN_RANGE[0]), float(U_IN_RANGE[1])]
         meta["radius_range"] = [float(R_RANGE[0]), float(R_RANGE[1])]
+        meta["true_x3_coeff"] = float(params.mu / params.rho)  # for sanity check of true physics
         params_list.append(meta)
 
         if store_uvp:

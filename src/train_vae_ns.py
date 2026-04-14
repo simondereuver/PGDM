@@ -276,7 +276,7 @@ def main():
     FACE_PACK_PAD_TO_HW = (160, 160)
     FACE_PACK_PAD_MULTIPLE = None
 
-    cache_name = "ns_uv_faces_p_pad160_fixedmu1e3_u055_090_r075_105_ss1"
+    cache_name = "ns_uv_faces_p_pad160_varnu_re080_250_u055_090_r075_105_ss1"
     if FIELD_KIND == "uvp_obs":
         CHANNEL_NAMES = ["u", "v", "p"]
         expected_C = 3
@@ -304,7 +304,7 @@ def main():
         generation_chunk_size=16,
         seed=0,
         use_multiprocessing=True,
-        mp_workers=8,
+        mp_workers=4,
     )
 
     assert raw_x.ndim == 5, f"unexpected raw_x ndim: {raw_x.ndim}, shape={raw_x.shape}"
