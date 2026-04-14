@@ -10,6 +10,7 @@ import torch
 
 from ..common_utils.csv_utils import append_csv_row, default_equations_csv_path
 from ..common_utils.experiment_utils import select_split_sequence_indices
+from ..common_utils.recovery_utils import evaluate_heat_exact_recovery
 from ..common_utils.frame_selection import (
     build_frame_selection_specs,
     parse_int_list,
@@ -231,11 +232,14 @@ def run_heat_experiment(
 
                     base_row = {
                         "status": "ok",
+                        "schema_version": "sr_main_v1",
                         "track": "heat_conduction",
                         "split": str(common_args.split),
                         "seq_index": int(seq_index),
+                        "source_seq_index": int(seq_index),
                         "seed": int(seed),
                         "variant": str(variant.name),
+                        "backend": backend_hooks.name,
                         "sr_algorithm": backend_hooks.name,
                         "selection_mode": str(spec.mode),
                         "selection_value": int(spec.value),
@@ -268,7 +272,7 @@ def run_heat_experiment(
                             if variant.name == "gt_sparse"
                             else "reconstructed_from_filled_face_flux"
                         ),
-                        "eval_policy": "self_variant",
+                        "eval_policy": "full_gt_same_source_sequence",
                         **backend_hooks.build_backend_row_fields(backend_args),
                     }
 
@@ -278,10 +282,10 @@ def run_heat_experiment(
                             k_train=seq.k_map,
                             qx_train=variant.qx_seq,
                             qy_train=variant.qy_seq,
-                            T_eval=variant.T_seq,
+                            T_eval=seq.T_real,
                             k_eval=seq.k_map,
-                            qx_eval=variant.qx_seq,
-                            qy_eval=variant.qy_seq,
+                            qx_eval=seq.qx_real,
+                            qy_eval=seq.qy_real,
                             dx=float(seq.dx),
                             crop_h=int(common_args.crop_h),
                             crop_w=int(common_args.crop_w),
@@ -295,18 +299,47 @@ def run_heat_experiment(
                             "selected_points": int(fit_output["selected_points"]),
                             "qx_expression": str(fit_output["qx_expression"]),
                             "qy_expression": str(fit_output["qy_expression"]),
+                            "equation_qx_final": str(fit_output["qx_expression"]),
+                            "equation_qy_final": str(fit_output["qy_expression"]),
+                            "equation_final": f"qx={fit_output['qx_expression']} || qy={fit_output['qy_expression']}",
+                            "qx_complexity": fit_output.get("qx_complexity", ""),
+                            "qy_complexity": fit_output.get("qy_complexity", ""),
                             "qx_mse": float(fit_output["qx_mse"]),
                             "qy_mse": float(fit_output["qy_mse"]),
                             "q_mse": float(fit_output["q_mse"]),
                             "qx_mae": float(fit_output["qx_mae"]),
                             "qy_mae": float(fit_output["qy_mae"]),
                             "q_mae": float(fit_output["q_mae"]),
+                            "qx_r2": float(fit_output["qx_r2"]),
+                            "qy_r2": float(fit_output["qy_r2"]),
+                            "q_r2": float(fit_output["q_r2"]),
+                            "qx_r2_clipped": float(fit_output["qx_r2_clipped"]),
+                            "qy_r2_clipped": float(fit_output["qy_r2_clipped"]),
+                            "q_r2_clipped": float(fit_output["q_r2_clipped"]),
                             "n_train_x": int(fit_output["n_train_x"]),
                             "n_train_y": int(fit_output["n_train_y"]),
                             "n_eval_x": int(fit_output["n_eval_x"]),
                             "n_eval_y": int(fit_output["n_eval_y"]),
                             "error": "",
                         }
+
+                        qx_rec = evaluate_heat_exact_recovery(
+                            str(fit_output["qx_expression"]),
+                            component="qx",
+                        )
+                        qy_rec = evaluate_heat_exact_recovery(
+                            str(fit_output["qy_expression"]),
+                            component="qy",
+                        )
+                        row["qx_exact_recovery"] = bool(qx_rec["exact_recovery"])
+                        row["qy_exact_recovery"] = bool(qy_rec["exact_recovery"])
+                        row["joint_exact_recovery"] = bool(
+                            row["qx_exact_recovery"] and row["qy_exact_recovery"]
+                        )
+                        row["qx_recovery_scale"] = qx_rec["scale_estimate"]
+                        row["qy_recovery_scale"] = qy_rec["scale_estimate"]
+                        row["qx_recovery_residual_rel"] = qx_rec["residual_rel"]
+                        row["qy_recovery_residual_rel"] = qy_rec["residual_rel"]
                         append_csv_row(common_args.csv_out, row)
                         n_ok += 1
 
@@ -343,6 +376,24 @@ def run_heat_experiment(
                                 "qx_mae": float("nan"),
                                 "qy_mae": float("nan"),
                                 "q_mae": float("nan"),
+                                "qx_r2": float("nan"),
+                                "qy_r2": float("nan"),
+                                "q_r2": float("nan"),
+                                "qx_r2_clipped": float("nan"),
+                                "qy_r2_clipped": float("nan"),
+                                "q_r2_clipped": float("nan"),
+                                "equation_qx_final": "",
+                                "equation_qy_final": "",
+                                "equation_final": "",
+                                "qx_complexity": "",
+                                "qy_complexity": "",
+                                "qx_exact_recovery": False,
+                                "qy_exact_recovery": False,
+                                "joint_exact_recovery": False,
+                                "qx_recovery_scale": float("nan"),
+                                "qy_recovery_scale": float("nan"),
+                                "qx_recovery_residual_rel": float("nan"),
+                                "qy_recovery_residual_rel": float("nan"),
                                 "n_train_x": 0,
                                 "n_train_y": 0,
                                 "n_eval_x": 0,

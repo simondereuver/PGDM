@@ -124,6 +124,8 @@ def run_gplearn_once(
     init_depth_max: int,
     n_jobs: int,
     verbose: int,
+    X_eval: np.ndarray | None = None,
+    y_eval: np.ndarray | None = None,
 ) -> dict[str, Any]:
     model = SymbolicRegressor(
         population_size=int(population_size),
@@ -150,13 +152,22 @@ def run_gplearn_once(
         random_state=int(random_state),
     )
     model.fit(X, y)
-    y_pred = np.asarray(model.predict(X), dtype=np.float64)
-    metrics = compute_fit_metrics(y, y_pred)
+    if X_eval is None or y_eval is None:
+        X_eval = X
+        y_eval = y
+
+    y_pred = np.asarray(model.predict(X_eval), dtype=np.float64)
+    metrics = compute_fit_metrics(y_eval, y_pred)
     equation_str = extract_best_equation_string(model)
+    complexity = ""
+    prog = getattr(model, "_program", None)
+    if prog is not None:
+        complexity = int(getattr(prog, "length_", len(getattr(prog, "program", []))))
     return {
         "model": model,
         "y_pred": y_pred,
         "equation_str": equation_str,
+        "equation_complexity": complexity,
         "metrics": metrics,
     }
 
@@ -167,6 +178,8 @@ def _fit_gplearn_backend_once(
     y: np.ndarray,
     seed: int,
     backend_args: GPLearnArgs,
+    X_eval: np.ndarray | None = None,
+    y_eval: np.ndarray | None = None,
 ) -> dict[str, Any]:
     return run_gplearn_once(
         X=X,
@@ -182,6 +195,8 @@ def _fit_gplearn_backend_once(
         init_depth_max=int(backend_args.init_depth_max),
         n_jobs=int(backend_args.gp_n_jobs),
         verbose=int(backend_args.gp_verbose),
+        X_eval=X_eval,
+        y_eval=y_eval,
     )
 
 

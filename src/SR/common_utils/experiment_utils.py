@@ -31,6 +31,8 @@ def select_split_sequence_indices(
         out = parse_int_list_fn(seq_indices_str)
         if not out:
             raise ValueError("--seq-indices was provided but no valid indices were parsed")
+        if len(set(int(i) for i in out)) != len(out):
+            raise ValueError("--seq-indices must contain distinct source sequence indices")
         bad_range = [int(i) for i in out if i < 0 or i >= total_b]
         if bad_range:
             raise ValueError(
@@ -161,7 +163,10 @@ def build_failed_result_row(
         "mse": float("nan"),
         "mae": float("nan"),
         "y_rms": float("nan"),
+        "r2": float("nan"),
+        "r2_clipped": float("nan"),
         "equation_best": "",
+        "equation_complexity": "",
         "n_expected_terms_present": 0,
         "all_expected_terms_present": False,
         "error": repr(error),
@@ -181,10 +186,52 @@ def build_failed_result_row(
 
 
 def compute_fit_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    return compute_standard_regression_metrics(y_true, y_pred)
+
+
+def _safe_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    y_true = np.asarray(y_true, dtype=np.float64).reshape(-1)
+    y_pred = np.asarray(y_pred, dtype=np.float64).reshape(-1)
+
+    if y_true.shape[0] == 0 or y_true.shape != y_pred.shape:
+        return float("nan")
+
+    y_mean = float(np.mean(y_true))
+    ss_res = float(np.sum((y_true - y_pred) ** 2))
+    ss_tot = float(np.sum((y_true - y_mean) ** 2))
+
+    if not np.isfinite(ss_tot) or ss_tot <= 1e-20:
+        return float("nan")
+
+    return float(1.0 - (ss_res / ss_tot))
+
+
+def compute_standard_regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    y_true = np.asarray(y_true, dtype=np.float64).reshape(-1)
+    y_pred = np.asarray(y_pred, dtype=np.float64).reshape(-1)
+
+    if y_true.shape[0] == 0 or y_true.shape != y_pred.shape:
+        return {
+            "mse": float("nan"),
+            "mae": float("nan"),
+            "y_rms": float("nan"),
+            "r2": float("nan"),
+            "r2_clipped": float("nan"),
+        }
+
     mse = float(np.mean((y_true - y_pred) ** 2))
     mae = float(np.mean(np.abs(y_true - y_pred)))
     y_rms = float(np.sqrt(np.mean(y_true**2)))
-    return {"mse": mse, "mae": mae, "y_rms": y_rms}
+    r2 = _safe_r2(y_true, y_pred)
+    r2_clipped = float(np.clip(r2, -1.0, 1.0)) if np.isfinite(r2) else float("nan")
+
+    return {
+        "mse": mse,
+        "mae": mae,
+        "y_rms": y_rms,
+        "r2": r2,
+        "r2_clipped": r2_clipped,
+    }
 
 
 def set_all_seeds(seed: int, deterministic: bool = False) -> None:

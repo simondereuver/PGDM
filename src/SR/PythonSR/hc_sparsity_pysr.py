@@ -13,7 +13,7 @@ except Exception as e:
     ) from e
 
 from ..common_utils.csv_utils import append_csv_row
-from ..common_utils.experiment_utils import subsample_xy
+from ..common_utils.experiment_utils import compute_standard_regression_metrics, subsample_xy
 from ..hc_utils.hc_experiment_runner import (
     HeatBackendHooks,
     HeatCommonArgs,
@@ -160,6 +160,7 @@ def _fit_single_target(
     random_state: int,
     parsimony: float,
     maxsize: int,
+    model_selection: str,
 ) -> dict:
     model = PySRRegressor(
         niterations=int(niterations),
@@ -167,7 +168,7 @@ def _fit_single_target(
         population_size=int(population_size),
         binary_operators=["+", "-", "*", "/"],
         unary_operators=["neg"],
-        model_selection="best",
+        model_selection=str(model_selection),
         parsimony=float(parsimony),
         maxsize=int(maxsize),
         verbosity=0,
@@ -182,9 +183,20 @@ def _fit_single_target(
     mse = float(np.mean((y_pred - y) ** 2))
     mae = float(np.mean(np.abs(y_pred - y)))
 
+    complexity = ""
+    try:
+        best = model.get_best()
+        if isinstance(best, dict) and "complexity" in best:
+            complexity = int(best["complexity"])
+        elif hasattr(best, "index") and "complexity" in best.index:
+            complexity = int(best["complexity"])
+    except Exception:
+        pass
+
     return {
         "model": model,
         "equation": _best_equation_string(model, variable_names),
+        "complexity": complexity,
         "mse": mse,
         "mae": mae,
         "n_train": int(X.shape[0]),
@@ -202,6 +214,7 @@ def fit_pysr_from_rows(
     random_state: int = 0,
     parsimony: float = 0.0,
     maxsize: int = 30,
+    model_selection: str = "best",
     Xx_eval: np.ndarray | None = None,
     yx_eval: np.ndarray | None = None,
     Xy_eval: np.ndarray | None = None,
@@ -219,6 +232,7 @@ def fit_pysr_from_rows(
         random_state=random_state,
         parsimony=parsimony,
         maxsize=maxsize,
+        model_selection=model_selection,
     )
     qy_fit = _fit_single_target(
         Xy_train,
@@ -229,6 +243,7 @@ def fit_pysr_from_rows(
         random_state=random_state + 1,
         parsimony=parsimony,
         maxsize=maxsize,
+        model_selection=model_selection,
     )
 
     if Xx_eval is None:
@@ -239,12 +254,14 @@ def fit_pysr_from_rows(
     qx_pred_eval = np.asarray(qx_fit["model"].predict(Xx_eval), dtype=np.float64)
     qy_pred_eval = np.asarray(qy_fit["model"].predict(Xy_eval), dtype=np.float64)
 
-    qx_mse = float(np.mean((qx_pred_eval - yx_eval) ** 2))
-    qy_mse = float(np.mean((qy_pred_eval - yy_eval) ** 2))
+    qx_metrics = compute_standard_regression_metrics(yx_eval, qx_pred_eval)
+    qy_metrics = compute_standard_regression_metrics(yy_eval, qy_pred_eval)
+    qx_mse = float(qx_metrics["mse"])
+    qy_mse = float(qy_metrics["mse"])
     q_mse = 0.5 * (qx_mse + qy_mse)
 
-    qx_mae = float(np.mean(np.abs(qx_pred_eval - yx_eval)))
-    qy_mae = float(np.mean(np.abs(qy_pred_eval - yy_eval)))
+    qx_mae = float(qx_metrics["mae"])
+    qy_mae = float(qy_metrics["mae"])
     q_mae = 0.5 * (qx_mae + qy_mae)
 
     return {
@@ -252,6 +269,8 @@ def fit_pysr_from_rows(
         "est_qy": qy_fit["model"],
         "qx_expression": qx_fit["equation"],
         "qy_expression": qy_fit["equation"],
+        "qx_complexity": qx_fit["complexity"],
+        "qy_complexity": qy_fit["complexity"],
         "qx_pred_eval": qx_pred_eval,
         "qy_pred_eval": qy_pred_eval,
         "qx_mse": qx_mse,
@@ -260,10 +279,17 @@ def fit_pysr_from_rows(
         "qx_mae": qx_mae,
         "qy_mae": qy_mae,
         "q_mae": q_mae,
+        "qx_r2": float(qx_metrics["r2"]),
+        "qy_r2": float(qy_metrics["r2"]),
+        "q_r2": 0.5 * (float(qx_metrics["r2"]) + float(qy_metrics["r2"])),
+        "qx_r2_clipped": float(qx_metrics["r2_clipped"]),
+        "qy_r2_clipped": float(qy_metrics["r2_clipped"]),
+        "q_r2_clipped": 0.5 * (float(qx_metrics["r2_clipped"]) + float(qy_metrics["r2_clipped"])),
         "n_train_x": int(len(yx_train)),
         "n_train_y": int(len(yy_train)),
         "n_eval_x": int(len(yx_eval)),
         "n_eval_y": int(len(yy_eval)),
+        "pysr_model_selection": str(model_selection),
     }
 
 
@@ -273,6 +299,7 @@ class HeatPySRArgs:
     population_size: int
     parsimony: float
     maxsize: int
+    model_selection: str = "best"
 
 
 def _fit_once(
@@ -326,6 +353,7 @@ def _fit_once(
         random_state=int(seed),
         parsimony=float(backend_args.parsimony),
         maxsize=int(backend_args.maxsize),
+        model_selection=str(backend_args.model_selection),
     )
 
     return {
@@ -340,6 +368,7 @@ def _backend_fields(args: HeatPySRArgs):
         "population_size": int(args.population_size),
         "parsimony": float(args.parsimony),
         "maxsize": int(args.maxsize),
+        "pysr_model_selection": str(args.model_selection),
     }
 
 
@@ -369,7 +398,6 @@ def _append_equations_table(
             {
                 "seq_index": int(seq_index),
                 "seed": int(seed),
-                "split": str(split),
                 "variant": str(variant),
                 "component": component,
                 "selection_mode": str(selection_mode),
@@ -378,6 +406,7 @@ def _append_equations_table(
                 "budget_mode": str(budget_mode),
                 "budget_target_points": int(budget_target_points),
                 "common_budget": int(common_budget),
+                "pysr_model_selection": str(fit_output.get("pysr_model_selection", "")),
                 "equation_str": str(expr),
                 "mse": float(mse),
             },
@@ -402,6 +431,13 @@ def build_parser():
     p.add_argument("--population-size", type=int, default=50)
     p.add_argument("--parsimony", type=float, default=0.0)
     p.add_argument("--maxsize", type=int, default=30)
+    p.add_argument(
+        "--pysr-model-selection",
+        type=str,
+        default="best",
+        choices=["best"],
+        help="PySR model-selection policy for the final equation",
+    )
     return p
 
 
@@ -413,6 +449,7 @@ def main():
         population_size=int(args.population_size),
         parsimony=float(args.parsimony),
         maxsize=int(args.maxsize),
+        model_selection=str(args.pysr_model_selection),
     )
     run_heat_pysr_experiment(common_args=common_args, backend_args=backend_args)
 

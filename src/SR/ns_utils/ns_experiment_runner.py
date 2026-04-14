@@ -15,8 +15,8 @@ from ..common_utils.experiment_utils import (
     compute_correlation_summary,
     select_split_sequence_indices,
     subsample_xy,
-    support_flags_from_equation,
 )
+from ..common_utils.recovery_utils import expected_terms_from_equation
 from ..common_utils.frame_selection import (
     build_frame_selection_specs,
     parse_int_list,
@@ -150,6 +150,7 @@ def _build_common_row_fields(common_args: NSCommonArgs) -> dict[str, Any]:
         "dm_steps": int(common_args.dm_steps),
         "dm_rho": float(common_args.dm_rho),
         "viscous_feature_mode": str(common_args.viscous_feature_mode),
+        "schema_version": "sr_main_v1",
     }
 
 
@@ -282,6 +283,30 @@ def run_ns_experiment(
                     make_variant_data(seq=seq, variant_name="physdm_fill", removed_idx=removed_idx, kept_idx=kept_idx),
                 ]
 
+                # Paper protocol: evaluate each fitted equation on full GT of the same source sequence.
+                eval_build_error: Exception | None = None
+                X_eval_full_gt = None
+                y_eval_full_gt = None
+                try:
+                    gt_full_time = np.arange(seq.u_real.shape[0], dtype=np.float64) * float(seq.dt)
+                    X_eval_full_gt, y_eval_full_gt, _ = extract_feature_matrix_for_sequence(
+                        u_seq=seq.u_real,
+                        v_seq=seq.v_real,
+                        p_seq=seq.p_real,
+                        mask_2d=seq.mask_2d,
+                        time_coords=gt_full_time,
+                        dx=float(seq.dx),
+                        dy=float(seq.dy),
+                        rho=float(seq.rho),
+                        mu=float(seq.mu),
+                        equation=str(common_args.equation),
+                        boundary_margin=int(common_args.boundary_margin),
+                        obstacle_margin=int(common_args.obstacle_margin),
+                        viscous_feature_mode=str(common_args.viscous_feature_mode),
+                    )
+                except Exception as e:
+                    eval_build_error = e
+
                 build_errors: dict[str, Exception] = {}
                 variant_xy: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                 candidate_counts: dict[str, int] = {}
@@ -340,7 +365,24 @@ def run_ns_experiment(
                         extra_backend_fields=backend_row_fields,
                     )
                     base_row["feature_names"] = ";".join(feature_names)
+                    base_row["backend"] = str(backend_hooks.name)
+                    base_row["source_seq_index"] = int(seq_index)
                     base_row["candidate_points"] = int(candidate_counts.get(variant.name, 0))
+                    base_row["eval_policy"] = "full_gt_same_source_sequence"
+
+                    if eval_build_error is not None:
+                        append_csv_row(
+                            common_args.csv_out,
+                            build_failed_result_row(
+                                base_row=base_row,
+                                status="error_build_eval_dataset",
+                                error=eval_build_error,
+                                selected_points=0,
+                                n_features=4,
+                            ),
+                        )
+                        n_failed += 1
+                        continue
 
                     if variant.name in build_errors:
                         append_csv_row(
@@ -371,6 +413,8 @@ def run_ns_experiment(
                             y=y_used,
                             seed=int(seed),
                             backend_args=backend_args,
+                            X_eval=X_eval_full_gt,
+                            y_eval=y_eval_full_gt,
                         )
 
                         eq_str = str(fit_output["equation_str"])
@@ -383,9 +427,17 @@ def run_ns_experiment(
                             "mse": float(metrics["mse"]),
                             "mae": float(metrics["mae"]),
                             "y_rms": float(metrics["y_rms"]),
+                            "r2": float(metrics["r2"]),
+                            "r2_clipped": float(metrics["r2_clipped"]),
                             "equation_best": eq_str,
-                            **support_flags_from_equation(eq_str, n_features=4),
+                            "equation_final": eq_str,
+                            "equation_complexity": fit_output.get("equation_complexity", ""),
+                            **expected_terms_from_equation(eq_str, n_features=4),
                             **corr_used,
+                            "target_mse": float(metrics["mse"]),
+                            "target_mae": float(metrics["mae"]),
+                            "target_r2": float(metrics["r2"]),
+                            "target_r2_clipped": float(metrics["r2_clipped"]),
                             "error": "",
                         }
                         append_csv_row(common_args.csv_out, row)

@@ -201,6 +201,8 @@ def run_deap_once(
     complexity_penalty: float,
     function_set: str,
     use_ephemeral_constants: bool,
+    X_eval: np.ndarray | None = None,
+    y_eval: np.ndarray | None = None,
 ) -> dict[str, Any]:
     _ensure_creator_types()
     random.seed(int(random_state))
@@ -267,14 +269,19 @@ def run_deap_once(
 
     best_individual = hof[0]
     func = toolbox.compile(expr=best_individual)
-    y_pred = _program_predict(func, X)
-    metrics = compute_fit_metrics(y, y_pred)
+    if X_eval is None or y_eval is None:
+        X_eval = X
+        y_eval = y
+
+    y_pred = _program_predict(func, X_eval)
+    metrics = compute_fit_metrics(y_eval, y_pred)
 
     return {
         "best_individual": best_individual,
         "logbook": logbook,
         "y_pred": y_pred,
         "equation_str": str(best_individual),
+        "equation_complexity": int(len(best_individual)),
         "metrics": metrics,
     }
 
@@ -285,6 +292,8 @@ def _fit_deap_backend_once(
     y: np.ndarray,
     seed: int,
     backend_args: DEAPArgs,
+    X_eval: np.ndarray | None = None,
+    y_eval: np.ndarray | None = None,
 ) -> dict[str, Any]:
     return run_deap_once(
         X=X,
@@ -303,6 +312,8 @@ def _fit_deap_backend_once(
         complexity_penalty=float(backend_args.complexity_penalty),
         function_set=str(backend_args.function_set),
         use_ephemeral_constants=bool(backend_args.use_ephemeral_constants),
+        X_eval=X_eval,
+        y_eval=y_eval,
     )
 
 

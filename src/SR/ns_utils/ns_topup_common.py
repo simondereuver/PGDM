@@ -253,10 +253,6 @@ def extract_feature_matrix_for_sequence(
     T, H, W = u.shape
     valid_st = np.broadcast_to(valid_space[None, :, :], (T, H, W)).copy()
 
-    if T >= 3:
-        valid_st[0] = False
-        valid_st[-1] = False
-
     flat_mask = valid_st.ravel()
 
     if equation == "u":

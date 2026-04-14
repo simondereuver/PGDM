@@ -15,7 +15,7 @@ except Exception as e:
     ) from e
 
 from ..common_utils.csv_utils import append_csv_row
-from ..common_utils.experiment_utils import subsample_xy
+from ..common_utils.experiment_utils import compute_standard_regression_metrics, subsample_xy
 from ..hc_utils.hc_experiment_runner import (
     HeatBackendHooks,
     HeatCommonArgs,
@@ -302,8 +302,10 @@ def fit_deap_from_rows(
     else:
         qy_pred_eval = np.asarray(qy_pred_eval, dtype=np.float32)
 
-    qx_mse = float(np.mean((qx_pred_eval - yx_eval) ** 2))
-    qy_mse = float(np.mean((qy_pred_eval - yy_eval) ** 2))
+    qx_metrics = compute_standard_regression_metrics(yx_eval, qx_pred_eval)
+    qy_metrics = compute_standard_regression_metrics(yy_eval, qy_pred_eval)
+    qx_mse = float(qx_metrics["mse"])
+    qy_mse = float(qy_metrics["mse"])
     q_mse = 0.5 * (qx_mse + qy_mse)
 
     return {
@@ -311,11 +313,22 @@ def fit_deap_from_rows(
         "est_qy": best_qy,
         "qx_expression": _pretty_expr(str(best_qx)),
         "qy_expression": _pretty_expr(str(best_qy)),
+        "qx_complexity": int(len(best_qx)),
+        "qy_complexity": int(len(best_qy)),
         "qx_pred_eval": qx_pred_eval,
         "qy_pred_eval": qy_pred_eval,
         "qx_mse": qx_mse,
         "qy_mse": qy_mse,
         "q_mse": q_mse,
+        "qx_mae": float(qx_metrics["mae"]),
+        "qy_mae": float(qy_metrics["mae"]),
+        "q_mae": 0.5 * (float(qx_metrics["mae"]) + float(qy_metrics["mae"])),
+        "qx_r2": float(qx_metrics["r2"]),
+        "qy_r2": float(qy_metrics["r2"]),
+        "q_r2": 0.5 * (float(qx_metrics["r2"]) + float(qy_metrics["r2"])),
+        "qx_r2_clipped": float(qx_metrics["r2_clipped"]),
+        "qy_r2_clipped": float(qy_metrics["r2_clipped"]),
+        "q_r2_clipped": 0.5 * (float(qx_metrics["r2_clipped"]) + float(qy_metrics["r2_clipped"])),
         "n_train_x": int(len(yx_train)),
         "n_train_y": int(len(yy_train)),
         "n_eval_x": int(len(yx_eval)),
@@ -398,15 +411,8 @@ def _fit_once(
         complexity_penalty=float(backend_args.complexity_penalty),
     )
 
-    qx_mae = float(np.mean(np.abs(out["qx_pred_eval"] - yx_eval)))
-    qy_mae = float(np.mean(np.abs(out["qy_pred_eval"] - yy_eval)))
-    q_mae = 0.5 * (qx_mae + qy_mae)
-
     return {
         **out,
-        "qx_mae": qx_mae,
-        "qy_mae": qy_mae,
-        "q_mae": q_mae,
         "selected_points": int(min(len(yx_train), len(yy_train))),
     }
 

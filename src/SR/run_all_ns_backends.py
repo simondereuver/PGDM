@@ -86,6 +86,15 @@ def build_parser() -> argparse.ArgumentParser:
     # PySR
     p.add_argument("--pysr-niterations", type=int, default=100)
     p.add_argument("--pysr-population-size", type=int, default=50)
+    p.add_argument("--pysr-parsimony", type=float, default=0.0)
+    p.add_argument("--pysr-maxsize", type=int, default=30)
+    p.add_argument(
+        "--pysr-model-selection",
+        type=str,
+        default="best",
+        choices=["best"],
+        help="PySR model-selection policy for the final equation",
+    )
 
     return p
 
@@ -173,6 +182,9 @@ def main() -> None:
         backend_args = PySRArgs(
             niterations=int(args.pysr_niterations),
             population_size=int(args.pysr_population_size),
+            parsimony=float(args.pysr_parsimony),
+            maxsize=int(args.pysr_maxsize),
+            model_selection=str(args.pysr_model_selection),
         )
         summaries.append(run_ns_pysr_experiment(common_args=common_args, backend_args=backend_args))
 

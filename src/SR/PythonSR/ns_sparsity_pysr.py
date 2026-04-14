@@ -28,6 +28,9 @@ from ..ns_utils.ns_experiment_runner import (
 class PySRArgs:
     niterations: int
     population_size: int
+    parsimony: float = 0.0
+    maxsize: int = 30
+    model_selection: str = "best"
 
 
 def append_pysr_equations_table(
@@ -48,45 +51,34 @@ def append_pysr_equations_table(
     common_budget: int,
     fit_output: dict[str, Any],
 ) -> None:
-    model: PySRRegressor = fit_output["model"]
-
-    try:
-        eq_df = model.equations_
-    except Exception:
-        return
-    if eq_df is None:
-        return
-
-    try:
-        eq_df = eq_df.reset_index(drop=True).copy()
-    except Exception:
+    """Append only the best equation to the equations table."""
+    equation_str = fit_output.get("equation_str", "")
+    if not equation_str:
         return
 
     removed_str = ";".join(str(int(i)) for i in np.asarray(removed_idx, dtype=np.int64).tolist())
     kept_str = ";".join(str(int(i)) for i in np.asarray(kept_idx, dtype=np.int64).tolist())
 
-    for rank, rec in enumerate(eq_df.to_dict(orient="records")):
-        row = {
-            "seq_index": int(seq_index),
-            "seed": int(seed),
-            "split": str(split),
-            "equation_target": str(equation_target),
-            "variant": str(variant),
-            "selection_mode": str(selection_mode),
-            "selection_value": int(selection_value),
-            "remove_every": int(selection_value) if selection_mode == "remove_every" else "",
-            "keep_n_real": int(selection_value) if selection_mode == "keep_n_real" else "",
-            "removed_frame_indices": removed_str,
-            "kept_frame_indices": kept_str,
-            "selected_points": int(selected_points),
-            "budget_mode": str(budget_mode),
-            "budget_target_points": int(budget_target_points),
-            "common_budget": int(common_budget),
-            "equation_rank": int(rank),
-        }
-        for k, v in rec.items():
-            row[str(k)] = safe_scalar(v)
-        append_csv_row(csv_path, row)
+    row = {
+        "seq_index": int(seq_index),
+        "seed": int(seed),
+        "split": str(split),
+        "equation_target": str(equation_target),
+        "variant": str(variant),
+        "selection_mode": str(selection_mode),
+        "selection_value": int(selection_value),
+        "remove_every": int(selection_value) if selection_mode == "remove_every" else "",
+        "keep_n_real": int(selection_value) if selection_mode == "keep_n_real" else "",
+        "removed_frame_indices": removed_str,
+        "kept_frame_indices": kept_str,
+        "selected_points": int(selected_points),
+        "budget_mode": str(budget_mode),
+        "budget_target_points": int(budget_target_points),
+        "common_budget": int(common_budget),
+        "pysr_model_selection": str(fit_output.get("pysr_model_selection", "")),
+        "equation_str": str(equation_str),
+    }
+    append_csv_row(csv_path, row)
 
 
 def extract_best_equation_string(model: PySRRegressor) -> str:
@@ -121,6 +113,11 @@ def run_pysr_once(
     niterations: int,
     population_size: int,
     random_state: int,
+    model_selection: str,
+    parsimony: float = 0.0,
+    maxsize: int = 30,
+    X_eval: np.ndarray | None = None,
+    y_eval: np.ndarray | None = None,
 ) -> dict[str, Any]:
     model = PySRRegressor(
         niterations=int(niterations),
@@ -128,21 +125,40 @@ def run_pysr_once(
         population_size=int(population_size),
         binary_operators=["+", "-", "*", "/"],
         unary_operators=["neg"],
-        model_selection="best",
+        model_selection=str(model_selection),
+        parsimony=float(parsimony),
+        maxsize=int(maxsize),
         verbosity=0,
         random_state=int(random_state),
         deterministic=True,
         parallelism="serial",
     )
     model.fit(X, y)
-    y_pred = np.asarray(model.predict(X), dtype=np.float64)
-    metrics = compute_fit_metrics(y, y_pred)
+    if X_eval is None or y_eval is None:
+        X_eval = X
+        y_eval = y
+
+    y_pred = np.asarray(model.predict(X_eval), dtype=np.float64)
+    metrics = compute_fit_metrics(y_eval, y_pred)
     equation_str = extract_best_equation_string(model)
+
+    complexity = ""
+    try:
+        best = model.get_best()
+        if isinstance(best, dict) and "complexity" in best:
+            complexity = int(best["complexity"])
+        elif hasattr(best, "index") and "complexity" in best.index:
+            complexity = int(best["complexity"])
+    except Exception:
+        pass
+
     return {
         "model": model,
         "y_pred": y_pred,
         "equation_str": equation_str,
+        "equation_complexity": complexity,
         "metrics": metrics,
+        "pysr_model_selection": str(model_selection),
     }
 
 
@@ -152,6 +168,8 @@ def _fit_pysr_backend_once(
     y: np.ndarray,
     seed: int,
     backend_args: PySRArgs,
+    X_eval: np.ndarray | None = None,
+    y_eval: np.ndarray | None = None,
 ) -> dict[str, Any]:
     return run_pysr_once(
         X=X,
@@ -159,6 +177,11 @@ def _fit_pysr_backend_once(
         niterations=int(backend_args.niterations),
         population_size=int(backend_args.population_size),
         random_state=int(seed),
+        model_selection=str(backend_args.model_selection),
+        parsimony=float(backend_args.parsimony),
+        maxsize=int(backend_args.maxsize),
+        X_eval=X_eval,
+        y_eval=y_eval,
     )
 
 
@@ -166,6 +189,9 @@ def _build_pysr_backend_row_fields(backend_args: PySRArgs) -> dict[str, Any]:
     return {
         "niterations": int(backend_args.niterations),
         "population_size": int(backend_args.population_size),
+        "parsimony": float(backend_args.parsimony),
+        "maxsize": int(backend_args.maxsize),
+        "pysr_model_selection": str(backend_args.model_selection),
     }
 
 
@@ -197,6 +223,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_ns_common_args(parser)
     parser.add_argument("--niterations", type=int, default=100)
     parser.add_argument("--population-size", type=int, default=50)
+    parser.add_argument("--parsimony", type=float, default=0.0)
+    parser.add_argument("--maxsize", type=int, default=30)
+    parser.add_argument(
+        "--pysr-model-selection",
+        type=str,
+        default="best",
+        choices=["best"],
+        help="PySR model-selection policy for the final equation",
+    )
     return parser
 
 
@@ -207,6 +242,9 @@ def main() -> None:
     backend_args = PySRArgs(
         niterations=int(args.niterations),
         population_size=int(args.population_size),
+        parsimony=float(args.parsimony),
+        maxsize=int(args.maxsize),
+        model_selection=str(args.pysr_model_selection),
     )
 
     run_ns_pysr_experiment(common_args=common_args, backend_args=backend_args)
