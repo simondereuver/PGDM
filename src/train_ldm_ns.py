@@ -13,6 +13,8 @@ from src.data.ns_dataloader import (
     NSLDMDataset,
     FieldScaler,
     collate_fn_ns_ldm,
+    NS_COND_MAP_NAMES,
+    NS_COND_VEC_NAMES,
 )
 from src.data.latent_scaling import estimate_latent_norm_stats
 
@@ -28,6 +30,56 @@ from src.training_analytics.cond_probe import (
     compute_cond_sensitivity_metrics_sigma_binned,
     compute_collapse_metrics_sigma_binned,
 )
+
+
+def infer_vae_arch_from_ckpt(ckpt: dict) -> dict:
+    """
+    Infer VAE architecture from checkpoint metadata, with safe fallbacks from state_dict.
+    """
+    sd = ckpt.get("state_dict", {})
+
+    latent_dim = ckpt.get("latent_dim", None)
+    if latent_dim is None and "encoder.to_mu.weight" in sd:
+        latent_dim = int(sd["encoder.to_mu.weight"].shape[0])
+    if latent_dim is None:
+        raise KeyError("Could not infer latent_dim from VAE checkpoint")
+
+    in_ch = ckpt.get("in_ch", None)
+    if in_ch is None and "encoder.enc.0.weight" in sd:
+        in_ch = int(sd["encoder.enc.0.weight"].shape[1])
+    if in_ch is None and "encoder.conv.0.weight" in sd:
+        in_ch = int(sd["encoder.conv.0.weight"].shape[1])
+    if in_ch is None:
+        raise KeyError("Could not infer in_ch from VAE checkpoint")
+
+    out_ch = ckpt.get("out_ch", None)
+    if out_ch is None and "decoder.dec.4.weight" in sd:
+        out_ch = int(sd["decoder.dec.4.weight"].shape[0])
+    if out_ch is None:
+        # NS VAE variants in this repo use same in/out channel count.
+        out_ch = int(in_ch)
+
+    base_ch = ckpt.get("base_ch", None)
+    if base_ch is None and "encoder.conv.0.weight" in sd:
+        base_ch = int(sd["encoder.conv.0.weight"].shape[0])
+    if base_ch is None:
+        base_ch = 32
+
+    num_downsamples = ckpt.get("num_downsamples", None)
+    if num_downsamples is None:
+        enc_conv_ws = [k for k in sd.keys() if k.startswith("encoder.conv") and k.endswith(".weight")]
+        if enc_conv_ws:
+            num_downsamples = int(len(enc_conv_ws))
+        else:
+            num_downsamples = 2
+
+    return {
+        "latent_dim": int(latent_dim),
+        "in_ch": int(in_ch),
+        "out_ch": int(out_ch),
+        "base_ch": int(base_ch),
+        "num_downsamples": int(num_downsamples),
+    }
 
 
 @torch.no_grad()
@@ -221,7 +273,19 @@ def make_subset_loader(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--vae_ckpt", type=str, default="checkpoints/vae_ns/20260323-151220/vae_ns_last.pt")
+    ap.add_argument("--vae_ckpt", type=str, default="checkpoints/vae_ns/20260414-212918/vae_ns_last.pt")
+    ap.add_argument("--epochs", type=int, default=150)
+    ap.add_argument("--batch_size", type=int, default=24)
+    ap.add_argument("--num_workers", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--x0_aux_weight", type=float, default=0.5)
+    ap.add_argument("--ch_w_u", type=float, default=1.0)
+    ap.add_argument("--ch_w_v", type=float, default=1.0)
+    ap.add_argument("--ch_w_p", type=float, default=2.5)
+    ap.add_argument("--cond_probe_every", type=int, default=500)
+    ap.add_argument("--unet_base_ch", type=int, default=64)
+    ap.add_argument("--unet_multipliers", type=str, default="1,2,2,2")
+    ap.add_argument("--unet_dropout", type=float, default=0.1)
     args = ap.parse_args()
 
     # ------------------
@@ -236,18 +300,8 @@ def main():
     VAL_FRAC = 0.1
     SPLIT_SEED = 42
 
-    # Field kind selection: "uvp_obs" (default) or "uv_faces" (packed)
     FIELD_KIND = "uv_faces_p"
-    FIELD_KIND = "uv_faces_p"
-
-    if FIELD_KIND == "uvp_obs":
-        channel_names = ["u", "v", "p"]
-    elif FIELD_KIND == "uv_faces":
-        channel_names = ["u_face", "v_face"]
-    elif FIELD_KIND == "uv_faces_p":
-        channel_names = ["u_face", "v_face", "p_center"]
-    else:
-        raise ValueError(f"Unknown FIELD_KIND: {FIELD_KIND}")
+    channel_names = ["u_face", "v_face", "p_center"]
 
     FACE_PACK_PAD_TO_HW = (160, 160)
     FACE_PACK_PAD_MULTIPLE = None
@@ -257,29 +311,28 @@ def main():
     LAT_NORM_BATCHES = 200
 
     # cond probe
-    COND_PROBE_EVERY = 50
+    COND_PROBE_EVERY = int(args.cond_probe_every)
     COND_PROBE_BATCH_CAP = 32
 
     PHYS_W_TARGET = 0.15
     PHYS_WARMUP_STEPS = 5000
     SIGMA_PHYS_MAX = 2.0
-    X0_AUX_WEIGHT = 0.5
+    X0_AUX_WEIGHT = float(args.x0_aux_weight)
 
-    epochs = 250
+    epochs = int(args.epochs)
 
-    # Load/generate active NS DM dataset.
-    # Determine cache name and field_kind parameter based on configuration
-    if FIELD_KIND == "uvp_obs":
-        cache_name = "ns_uvp_obs_v1"
-        field_kind_arg = "uvp_obs"
-    elif FIELD_KIND == "uv_faces":
-        cache_name = "ns_uv_faces_pad160_fixedmu1e3_u055_090_r075_105_ss1"
-        field_kind_arg = "uv_faces"
-    elif FIELD_KIND == "uv_faces_p":
-        cache_name = "ns_uv_faces_p_pad160_fixedmu1e3_u055_090_r075_105_ss1"
-        field_kind_arg = "uv_faces_p"
-    else:
-        raise ValueError(f"Unknown FIELD_KIND: {FIELD_KIND}")
+    if not (
+        abs(float(args.ch_w_u) - 1.0) < 1e-12
+        and abs(float(args.ch_w_v) - 1.0) < 1e-12
+        and abs(float(args.ch_w_p) - 1.0) < 1e-12
+    ):
+        print(
+            "[warn] --ch_w_u/--ch_w_v/--ch_w_p are physical-space channel weights, "
+            "but train_ldm_ns optimizes latent channels. These flags are ignored in latent training."
+        )
+
+    # Load/generate active NS DM dataset (uv_faces_p only).
+    cache_name = "ns_uv_faces_p_pad160_varnu_re080_250_u055_090_r075_105_ss1"
 
     raw_x, raw_mask, raw_sdf, params_list = load_or_generate_ns_data(
         data_root="data/ns2d",
@@ -288,7 +341,7 @@ def main():
         H=H,
         W=W,
         cache_name=cache_name,
-        field_kind=field_kind_arg,
+        field_kind=FIELD_KIND,
         face_pack_pad_to_hw=FACE_PACK_PAD_TO_HW,
         face_pack_pad_multiple=FACE_PACK_PAD_MULTIPLE,
         generation_chunk_size=8,
@@ -348,18 +401,20 @@ def main():
         except Exception:
             pass
 
-    # Load VAE with field-specific channel counts.
-    if FIELD_KIND == "uvp_obs":
-        vae_in_ch = 3
-        vae_out_ch = 3
-    elif FIELD_KIND == "uv_faces":
-        vae_in_ch = 2
-        vae_out_ch = 2
-    elif FIELD_KIND == "uv_faces_p":
-        vae_in_ch = 3
-        vae_out_ch = 3
-    
-    vae = VAE3D(latent_dim=64, in_ch=vae_in_ch, out_ch=vae_out_ch, base_ch=32, num_downsamples=2).to(device)
+    vae_arch = infer_vae_arch_from_ckpt(ckpt)
+    print(
+        "[NS VAE arch] "
+        f"latent_dim={vae_arch['latent_dim']} in_ch={vae_arch['in_ch']} out_ch={vae_arch['out_ch']} "
+        f"base_ch={vae_arch['base_ch']} num_downsamples={vae_arch['num_downsamples']}"
+    )
+
+    vae = VAE3D(
+        latent_dim=vae_arch["latent_dim"],
+        in_ch=vae_arch["in_ch"],
+        out_ch=vae_arch["out_ch"],
+        base_ch=vae_arch["base_ch"],
+        num_downsamples=vae_arch["num_downsamples"],
+    ).to(device)
     vae.load_state_dict(ckpt["state_dict"])
     vae.eval()
     for p in vae.parameters():
@@ -368,15 +423,24 @@ def main():
     # ------------------
     # Dataset + loaders
     # ------------------
-    batch_size = 16
-    num_workers = 0 if os.name == "nt" else 4
-
+    batch_size = int(args.batch_size)
+    num_workers = int(args.num_workers)
+    print(f"Using batch_size={batch_size} num_workers={num_workers}")
     base_ds = NSLDMDataset(
         raw_x=raw_x,
         raw_mask=raw_mask,
         raw_sdf=raw_sdf,
         params_list=params_list,
         scaler=scaler,
+    )
+
+    x_probe, cond_probe = base_ds[int(idx_train[0])]
+    cond_map_channels = int(cond_probe["maps"].shape[0])
+    cond_vec_dim = int(cond_probe["vec"].shape[0])
+    print(
+        f"[probe] in_ch={int(x_probe.shape[0])} "
+        f"cond_map_channels={cond_map_channels} "
+        f"cond_vec_dim={cond_vec_dim}"
     )
 
     train_ds, train_dl = make_subset_loader(
@@ -434,28 +498,29 @@ def main():
     # ------------------
     # UNet in latent space
     # ------------------
-    # Derive latent spatial size from packed input shape (not from H, W directly).
-    if FIELD_KIND == "uvp_obs":
-        # UVP mode: use center grid dimensions
-        H_lat = H // 4
-        W_lat = W // 4
-    else:
-        # Face mode: derive from packed input dimensions
-        H_actual = raw_x.shape[-2]
-        W_actual = raw_x.shape[-1]
-        if H_actual != W_actual:
-            raise ValueError(
-                f"Packed face tensor must be square for UNet; "
-                f"got spatial shape {H_actual} x {W_actual}"
-            )
-        # VAE has num_downsamples=2, so latent is 1/4 of input
-        H_lat = H_actual // 4
-        W_lat = W_actual // 4
+    # Derive latent spatial size from packed input dimensions.
+    H_actual = raw_x.shape[-2]
+    W_actual = raw_x.shape[-1]
+    if H_actual != W_actual:
+        raise ValueError(
+            f"Packed face tensor must be square for UNet; "
+            f"got spatial shape {H_actual} x {W_actual}"
+        )
+    # VAE has num_downsamples=2, so latent is 1/4 of input.
+    H_lat = H_actual // 4
+    W_lat = W_actual // 4
     
+    latent_dim = int(vae_arch["latent_dim"])
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
 
-    channels = [64, 128, 128, 128]
+    unet_multipliers = [int(x.strip()) for x in str(args.unet_multipliers).split(",") if x.strip()]
+    if not unet_multipliers:
+        raise ValueError("--unet_multipliers must contain at least one integer")
+    if any(m <= 0 for m in unet_multipliers):
+        raise ValueError("--unet_multipliers must be positive integers")
+
+    channels = [int(args.unet_base_ch) * m for m in unet_multipliers]
     res = H_lat
     pyramid = [res]
     for _ in range(len(channels) - 1):
@@ -466,28 +531,26 @@ def main():
     attn_resolutions = [r for r in pyramid if r <= 20]
     # likely [20, 10, 5]
 
-    # NS conditioning dims:
-    # maps: [mask,sdf,inflow,x_rel,y_rel] => 5
-    # vec:  [Re_norm, u_in_norm, obstacle_size_norm] => 3
+    # NS conditioning dims are inferred from the dataset probe.
     unet = Unet(
         in_dim=H_lat,
-        in_ch=64,
-        out_ch=64,
+        in_ch=latent_dim,
+        out_ch=latent_dim,
         seq_len=T,
         temb_ch=temb_ch,
         sig_embed=sig_embed,
-        channels=[64, 128, 128, 128],
+        channels=[128,128,192,256],
         attn_resolutions=[20,10,5],
         num_res_blocks=1,
-        dropout=0.1,
-        cond_map_channels=5,
-        cond_vec_dim=3,
+        dropout=float(args.unet_dropout),
+        cond_map_channels=cond_map_channels,
+        cond_vec_dim=cond_vec_dim,
         cond_adapter_cls=NSCondAdapter,
     ).to(device)
 
     model = EDMPrecond(
         net=unet,
-        input_dims=(64, T, H_lat, W_lat),
+        input_dims=(latent_dim, T, H_lat, W_lat),
     ).to(device)
 
     SIGMA_MIN = 0.02
@@ -581,7 +644,7 @@ def main():
         model=model,
         schedule=schedule,
         epochs=epochs,
-        lr=1e-4,
+        lr=float(args.lr),
         preprocess_batch=preprocess_batch,
         accelerator=accelerator,
         loss_cfg=loss_cfg,
@@ -668,7 +731,7 @@ def main():
 
     # Save DM ckpt with field-specific metadata
     os.makedirs("checkpoints", exist_ok=True)
-    ckpt_out = f"checkpoints/unet3d_ns_lat64_{run_id}.pt"
+    ckpt_out = f"checkpoints/unet3d_ns_lat{latent_dim}_{run_id}.pt"
 
     # Build checkpoint dict with common fields
     ckpt_dict = {
@@ -700,33 +763,21 @@ def main():
             "global": {"mean": float(latent_mean), "std": float(latent_std)},
             "per_channel": {"mean_c": latent_mean_c.astype(np.float32), "std_c": latent_std_c.astype(np.float32)},
         },
+        "conditioning": {
+            "cond_map_channels": int(cond_map_channels),
+            "cond_vec_dim": int(cond_vec_dim),
+            "map_channel_names": list(NS_COND_MAP_NAMES),
+            "vec_feature_names": list(NS_COND_VEC_NAMES),
+        },
     }
 
-    # Add field-specific metadata
-    if FIELD_KIND == "uvp_obs":
-        ckpt_dict.update({
-            "cache_name": "ns_uvp_obs_v1",
-            "channel_names": channel_names,
-            "grid_contract": "UVP observations on the cell grid",
-        })
-    elif FIELD_KIND == "uv_faces":  # face mode
-        ckpt_dict.update({
-            "cache_name": cache_name,
-            "channel_names": channel_names,
-            "face_pack_pad_to_hw": FACE_PACK_PAD_TO_HW,
-            "face_pack_pad_multiple": FACE_PACK_PAD_MULTIPLE,
-            "raw_input_hw": (int(H_actual), int(W_actual)),
-        })
-    elif FIELD_KIND == "uv_faces_p":
-        ckpt_dict.update({
-            "cache_name": cache_name,
-            "channel_names": ["u_face", "v_face", "p_center"],
-            "face_pack_pad_to_hw": FACE_PACK_PAD_TO_HW,
-            "face_pack_pad_multiple": FACE_PACK_PAD_MULTIPLE,
-            "raw_input_hw": (int(H_actual), int(W_actual)),
-        })
-    else:
-        raise ValueError(f"Unknown FIELD_KIND: {FIELD_KIND}")
+    ckpt_dict.update({
+        "cache_name": cache_name,
+        "channel_names": channel_names,
+        "face_pack_pad_to_hw": FACE_PACK_PAD_TO_HW,
+        "face_pack_pad_multiple": FACE_PACK_PAD_MULTIPLE,
+        "raw_input_hw": (int(H_actual), int(W_actual)),
+    })
 
     torch.save(ckpt_dict, ckpt_out)
     print("Saved:", ckpt_out)

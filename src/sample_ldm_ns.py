@@ -247,6 +247,65 @@ def assert_cond_ok(cond: Dict[str, torch.Tensor], cond_map_channels: int, cond_v
     assert cond["maps"].shape[1] == cond_map_channels, (cond["maps"].shape, cond_map_channels)
     assert cond["vec"].shape[1] == cond_vec_dim, (cond["vec"].shape, cond_vec_dim)
 
+
+def infer_ns_cond_dims_from_ckpt(dm_ckpt: dict) -> tuple[int, int]:
+    cond_meta = dm_ckpt.get("conditioning", {})
+    c_map = cond_meta.get("cond_map_channels", None)
+    c_vec = cond_meta.get("cond_vec_dim", None)
+    if c_map is not None and c_vec is not None:
+        return int(c_map), int(c_vec)
+
+    sd = dm_ckpt.get("state_dict", {})
+
+    c_map = None
+    w_map = sd.get("net.cond_map_proj2d.weight", None)
+    if isinstance(w_map, torch.Tensor) and w_map.ndim == 4:
+        c_map = int(w_map.shape[1])
+
+    c_vec = None
+    w_vec = sd.get("net.cond_vec_mlp.0.weight", None)
+    if isinstance(w_vec, torch.Tensor) and w_vec.ndim == 2:
+        c_vec = int(w_vec.shape[1])
+
+    if c_map is None:
+        c_map = 5
+    if c_vec is None:
+        c_vec = 3
+    return int(c_map), int(c_vec)
+
+
+def adapt_cond_to_dims(cond: Dict[str, torch.Tensor], cond_map_channels: int, cond_vec_dim: int) -> Dict[str, torch.Tensor]:
+    out = {k: v for k, v in cond.items()}
+
+    maps = out.get("maps", None)
+    if maps is not None:
+        cm = int(maps.shape[1])
+        if cm > cond_map_channels:
+            maps = maps[:, :cond_map_channels]
+        elif cm < cond_map_channels:
+            pad = torch.zeros(
+                maps.shape[0],
+                cond_map_channels - cm,
+                maps.shape[2],
+                maps.shape[3],
+                dtype=maps.dtype,
+                device=maps.device,
+            )
+            maps = torch.cat([maps, pad], dim=1)
+        out["maps"] = maps
+
+    vec = out.get("vec", None)
+    if vec is not None:
+        cv = int(vec.shape[1])
+        if cv > cond_vec_dim:
+            vec = vec[:, :cond_vec_dim]
+        elif cv < cond_vec_dim:
+            pad = torch.zeros(vec.shape[0], cond_vec_dim - cv, dtype=vec.dtype, device=vec.device)
+            vec = torch.cat([vec, pad], dim=1)
+        out["vec"] = vec
+
+    return out
+
 def to_np_tchw(x: torch.Tensor) -> np.ndarray:
     # (1,C,T,H,W) -> (T,C,H,W)
     return (
@@ -407,8 +466,9 @@ def main():
     x_probe, cond_probe = get_one(pick[0])
 
     in_ch = int(x_probe.shape[1])
-    cond_map_channels = int(cond_probe["maps"].shape[1])
-    cond_vec_dim = int(cond_probe["vec"].shape[1])
+    data_cond_map_channels = int(cond_probe["maps"].shape[1])
+    data_cond_vec_dim = int(cond_probe["vec"].shape[1])
+    cond_map_channels, cond_vec_dim = infer_ns_cond_dims_from_ckpt(dm)
 
     static_eval_valid_mask = make_eval_mask(
         field_kind=FIELD_KIND,
@@ -422,8 +482,10 @@ def main():
 
     print(
         f"[probe] in_ch={in_ch} "
-        f"cond_map_channels={cond_map_channels} "
-        f"cond_vec_dim={cond_vec_dim}"
+        f"data_cond_map_channels={data_cond_map_channels} "
+        f"data_cond_vec_dim={data_cond_vec_dim} "
+        f"model_cond_map_channels={cond_map_channels} "
+        f"model_cond_vec_dim={cond_vec_dim}"
     )
 
     vae = VAE3D(
@@ -505,6 +567,7 @@ def main():
 
     for j, idx in enumerate(pick):
         x0_uvp_trans, cond = get_one(idx)
+        cond = adapt_cond_to_dims(cond, cond_map_channels=cond_map_channels, cond_vec_dim=cond_vec_dim)
         assert_cond_ok(cond, cond_map_channels=cond_map_channels, cond_vec_dim=cond_vec_dim)
 
         meta = params_list[int(idx)]

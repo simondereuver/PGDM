@@ -17,10 +17,8 @@ from tqdm import tqdm
 # IMPORTANT: this must be importable in worker processes
 from src.equations.navier_stokes.dataset_gen import generate_ns_dataset_chunk
 from src.data.ns_face_packing import (
-    pack_uv_faces_to_canvas,
     resolve_face_canvas_hw,
     pack_uv_faces_and_pressure,
-    build_face_valid_masks,
     pack_uv_faces_p_valid_mask_from_obstacle_mask,
 )
 
@@ -105,6 +103,36 @@ def compute_channel_scales(raw: np.ndarray, mode: str = "std") -> np.ndarray:
 # Conditioning
 # ----------------------------
 
+NS_COND_MAP_NAMES = [
+    "mask",
+    "sdf_signed",
+    "sdf_abs",
+    "near_obstacle",
+    "inflow_profile",
+    "wall_distance",
+    "x_rel",
+    "y_rel",
+    "obstacle_potential",
+    "upstream_stagnation_prior",
+    "nu_norm_map",
+    "re_norm_map",
+    "u_in_norm_map",
+    "obstacle_size_norm_map",
+]
+
+NS_COND_VEC_NAMES = [
+    "nu_norm",
+    "re_norm",
+    "mu_norm",
+    "u_in_norm",
+    "obstacle_size_norm",
+    "obstacle_cx_norm",
+    "obstacle_cy_norm",
+    "aoa_norm",
+    "shape_code",
+    "thickness_norm",
+]
+
 def _get_range_from_params(
     params: dict,
     key: str,
@@ -149,17 +177,23 @@ def _norm01(
     return float(np.clip((value - lo) / (hi - lo + 1e-12), 0.0, 1.0))
 
 
+def _parse_naca_thickness(obstacle_naca: str) -> float:
+    s = str(obstacle_naca).strip()
+    if len(s) < 2 or (not s[-2:].isdigit()):
+        return 0.12
+    return float(int(s[-2:])) / 100.0
+
+
 def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -> dict:
     """
     mask,sdf: (1,H,W) numpy arrays for this sample.
 
-    Returns dict with:
-      maps: (Cc,H,W) torch
-      vec:  (3,) torch = [nu_norm, u_in_norm, obstacle_size_norm]
+        Returns dict with:
+            maps: (Cc,H,W) torch, with channels in NS_COND_MAP_NAMES order
+            vec:  (D,) torch, with channels in NS_COND_VEC_NAMES order
 
     Notes:
-    - rho is assumed fixed globally, so it is NOT included in the conditioning vector.
-    - nu is the physically relevant coefficient multiplying the Laplacian term in the PDE.
+        - nu is the physically relevant coefficient multiplying the Laplacian term in the PDE.
     - This method prefers explicit metadata such as:
         sampled_nu, sampled_mu, sampled_rho, re_range, u_in_range, radius_range
       but also falls back safely to mu/rho and default regime ranges.
@@ -185,7 +219,9 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     else:
         sdf_scale = max(min(lx, ly), 1e-12)
 
-    sdf_t = torch.from_numpy(np.clip(sdf_np / sdf_scale, -1.0, 1.0))
+    sdf_signed = torch.from_numpy(np.clip(sdf_np / sdf_scale, -1.0, 1.0))
+    sdf_abs = torch.from_numpy(np.clip(np.abs(sdf_np) / sdf_scale, 0.0, 1.0))
+    near_obstacle = torch.exp(-torch.abs(sdf_signed) / 0.25)
 
     # -------------------------------------------------
     # Inflow map
@@ -220,11 +256,45 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     x_rel = ((X - cx) / (lx + 1e-12)).unsqueeze(0)
     y_rel = ((Y - cy) / (ly + 1e-12)).unsqueeze(0)
 
-    maps = torch.cat([mask_t, sdf_t, inflow_map, x_rel, y_rel], dim=0).float()
+    dist_left = X
+    dist_right = float(lx) - X
+    dist_bottom = Y
+    dist_top = float(ly) - Y
+    wall_dist = torch.minimum(torch.minimum(dist_left, dist_right), torch.minimum(dist_bottom, dist_top))
+    wall_scale = max(0.5 * min(lx, ly), 1e-12)
+    wall_dist = torch.clamp(wall_dist / wall_scale, 0.0, 1.0).unsqueeze(0)
+
+    if obstacle_kind == "circle":
+        l_ref = max(2.0 * float(params.get("obstacle_radius", 0.09)), 1e-12)
+    elif obstacle_kind == "airfoil_naca4":
+        l_ref = max(float(params.get("obstacle_chord", 0.25)), 1e-12)
+    else:
+        l_ref = max(min(lx, ly), 1e-12)
+
+    r = torch.sqrt((X - cx) ** 2 + (Y - cy) ** 2)
+    obstacle_potential = (l_ref / (r + l_ref + 1e-12)).clamp(0.0, 1.0).unsqueeze(0)
+    upstream_gate = torch.sigmoid((cx - X) / (0.10 * lx + 1e-12))
+    upstream_stag = (obstacle_potential.squeeze(0) * upstream_gate).unsqueeze(0)
+
+    maps = torch.cat(
+        [
+            mask_t,
+            sdf_signed,
+            sdf_abs,
+            near_obstacle,
+            inflow_map,
+            wall_dist,
+            x_rel,
+            y_rel,
+            obstacle_potential,
+            upstream_stag,
+        ],
+        dim=0,
+    ).float()
 
     # -------------------------------------------------
     # Conditioning vector
-    # vec = [nu_norm, u_in_norm, obstacle_size_norm]
+    # vec in NS_COND_VEC_NAMES order
     # -------------------------------------------------
 
     # Fixed-rho setup: use nu = mu / rho as the physically correct x3 coefficient.
@@ -245,6 +315,17 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     if nu is None:
         nu = mu / max(rho, 1e-12)
     nu = float(nu)
+
+    sampled_re = params.get("sampled_re", None)
+    if sampled_re is None:
+        if obstacle_kind == "circle":
+            l_ref_re = 2.0 * float(params.get("obstacle_radius", 0.09))
+        elif obstacle_kind == "airfoil_naca4":
+            l_ref_re = float(params.get("obstacle_chord", 0.25))
+        else:
+            l_ref_re = max(min(lx, ly), 1e-12)
+        sampled_re = float(u_in_max) * float(l_ref_re) / max(nu, 1e-12)
+    sampled_re = float(sampled_re)
 
     # Stored regime ranges from dataset metadata, with safe fallbacks.
     u_in_lo, u_in_hi = _get_range_from_params(params, "u_in_range", (0.55, 0.90))
@@ -278,10 +359,56 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
         nu_lo, nu_hi = nu_hi, nu_lo
 
     nu_norm = _norm01(nu, nu_lo, nu_hi)
+    re_norm = _norm01(sampled_re, re_lo, re_hi)
+
+    mu_lo = float(params.get("mu_min", rho * nu_lo))
+    mu_hi = float(params.get("mu_max", rho * nu_hi))
+    if mu_hi < mu_lo:
+        mu_lo, mu_hi = mu_hi, mu_lo
+    if mu_hi <= mu_lo:
+        mu_hi = mu_lo + 1e-12
+    mu_norm = _norm01(mu, mu_lo, mu_hi)
+
     u_in_norm = _norm01(u_in_max, u_in_lo, u_in_hi)
 
+    cx_lo, cx_hi = _get_range_from_params(params, "cx_range", (0.0, lx))
+    cy_lo, cy_hi = _get_range_from_params(params, "cy_range", (0.0, ly))
+    cx_norm = _norm01(cx, cx_lo, cx_hi)
+    cy_norm = _norm01(cy, cy_lo, cy_hi)
+
+    aoa = float(params.get("obstacle_aoa_deg", 0.0))
+    aoa_lo, aoa_hi = _get_range_from_params(params, "aoa_range_deg", (-20.0, 20.0))
+    aoa_norm = _norm01(aoa, aoa_lo, aoa_hi)
+
+    shape_code = 0.0 if obstacle_kind == "circle" else 1.0 if obstacle_kind == "airfoil_naca4" else 0.5
+    if obstacle_kind == "airfoil_naca4":
+        thickness = _parse_naca_thickness(params.get("obstacle_naca", "0012"))
+    elif obstacle_kind == "circle":
+        thickness = 1.0
+    else:
+        thickness = 0.5
+    thickness_norm = float(np.clip(thickness, 0.0, 1.0))
+
+    scalar_maps = torch.tensor(
+        [nu_norm, re_norm, u_in_norm, obstacle_size_norm],
+        dtype=torch.float32,
+    ).view(4, 1, 1).expand(4, H, W)
+
+    maps = torch.cat([maps, scalar_maps], dim=0)
+
     vec = torch.tensor(
-        [nu_norm, u_in_norm, obstacle_size_norm],
+        [
+            nu_norm,
+            re_norm,
+            mu_norm,
+            u_in_norm,
+            obstacle_size_norm,
+            cx_norm,
+            cy_norm,
+            aoa_norm,
+            shape_code,
+            thickness_norm,
+        ],
         dtype=torch.float32,
     )
 
@@ -318,7 +445,7 @@ class NSVAEDataset(Dataset):
         raw_x: np.ndarray,
         scaler: FieldScaler,
         *,
-        field_kind: str = "uvp_obs",
+        field_kind: str = "uv_faces_p",
         raw_mask: np.ndarray | None = None,
         face_pack_pad_to_hw: tuple[int, int] | None = None,
         face_pack_pad_multiple: int | None = None,
@@ -327,6 +454,8 @@ class NSVAEDataset(Dataset):
         self.raw_x = raw_x
         self.scaler = scaler
         self.field_kind = str(field_kind).lower()
+        if self.field_kind != "uv_faces_p":
+            raise ValueError(f"NSVAEDataset supports field_kind='uv_faces_p' only, got '{self.field_kind}'")
         self.raw_mask = raw_mask
         self.face_pack_pad_to_hw = face_pack_pad_to_hw
         self.face_pack_pad_multiple = face_pack_pad_multiple
@@ -343,35 +472,15 @@ class NSVAEDataset(Dataset):
         if not self.use_valid_mask:
             return x0
 
-        if self.field_kind == "uv_faces":
-            if self.raw_mask is None:
-                raise ValueError("raw_mask is required for uv_faces valid masking")
-            H = int(self.raw_mask.shape[-2])
-            W = int(self.raw_mask.shape[-1])
-            valid_np = build_face_valid_masks(
-                H,
-                W,
-                pad_to_hw=self.face_pack_pad_to_hw,
-                pad_multiple=self.face_pack_pad_multiple,
-                dtype=np.float32,
-            )
-
-        elif self.field_kind == "uv_faces_p":
-            if self.raw_mask is None:
-                raise ValueError("raw_mask is required for uv_faces_p valid masking")
-            obstacle_mask = self.raw_mask[idx, 0].astype(bool)  # (H,W)
-            valid_np = pack_uv_faces_p_valid_mask_from_obstacle_mask(
-                obstacle_mask,
-                pad_to_hw=self.face_pack_pad_to_hw,
-                pad_multiple=self.face_pack_pad_multiple,
-                dtype=np.float32,
-            )
-
-        else:
-            C = int(x0.shape[0])
-            Hc = int(x0.shape[2])
-            Wc = int(x0.shape[3])
-            valid_np = np.ones((C, Hc, Wc), dtype=np.float32)
+        if self.raw_mask is None:
+            raise ValueError("raw_mask is required for uv_faces_p valid masking")
+        obstacle_mask = self.raw_mask[idx, 0].astype(bool)  # (H,W)
+        valid_np = pack_uv_faces_p_valid_mask_from_obstacle_mask(
+            obstacle_mask,
+            pad_to_hw=self.face_pack_pad_to_hw,
+            pad_multiple=self.face_pack_pad_multiple,
+            dtype=np.float32,
+        )
 
         valid_t = torch.from_numpy(valid_np).unsqueeze(1).float()  # (C,1,H,W)
         return x0, valid_t
@@ -533,7 +642,7 @@ def _worker_generate_chunk(args):
     H = int(args["H"])
     W = int(args["W"])
     T = int(args["T"])
-    field_kind = str(args.get("field_kind", "uvp_obs")).lower()
+    field_kind = str(args.get("field_kind", "uv_faces_p")).lower()
     face_pack_pad_to_hw = args.get("face_pack_pad_to_hw", None)
     face_pack_pad_multiple = args.get("face_pack_pad_multiple", None)
     direct_write = bool(args.get("direct_write", False))
@@ -542,195 +651,108 @@ def _worker_generate_chunk(args):
     sdf_path = args.get("sdf_path", None)
     p_path = args.get("p_path", None)
 
-    p_obs = None
+    if field_kind != "uv_faces_p":
+        raise ValueError(f"load_or_generate_ns_data supports field_kind='uv_faces_p' only, got '{field_kind}'")
 
-    if field_kind == "uvp_obs":
-        _force_true, mask, sdf, params_list, uvp_obs = generate_ns_dataset_chunk(
-            B=count,
-            nx=W,
-            ny=H,
-            T_expected=T,
-            seed=seed,
-            store_uvp=True,
-            progress=False,  # IMPORTANT: no tqdm in workers
+    payload = generate_ns_dataset_chunk(
+        B=count,
+        nx=W,
+        ny=H,
+        T_expected=T,
+        seed=seed,
+        store_uvp=True,
+        store_uv_faces=True,
+        return_payload=True,
+        progress=False,
+        max_tries_factor=50,
+    )
+
+    mask = np.asarray(payload["mask"], dtype=np.uint8)
+    sdf = np.asarray(payload["sdf"], dtype=np.float32)
+    params_list = payload["params_list"]
+
+    u_faces_obs = payload.get("u_faces_obs", None)
+    v_faces_obs = payload.get("v_faces_obs", None)
+    p_obs = payload.get("p_obs", None)
+
+    if u_faces_obs is None:
+        raise RuntimeError("Expected u_faces_obs in uv_faces_p payload, got None")
+    if v_faces_obs is None:
+        raise RuntimeError("Expected v_faces_obs in uv_faces_p payload, got None")
+    if p_obs is None:
+        raise RuntimeError("Expected p_obs in uv_faces_p payload, got None")
+
+    u_faces_obs = np.asarray(u_faces_obs, dtype=np.float32)   # (B,T+1,H,W+1)
+    v_faces_obs = np.asarray(v_faces_obs, dtype=np.float32)   # (B,T+1,H+1,W)
+    p_obs = np.asarray(p_obs, dtype=np.float32)               # (B,T+1,H,W)
+
+    expected_u_shape = (count, T + 1, H, W + 1)
+    expected_v_shape = (count, T + 1, H + 1, W)
+    expected_p_shape = (count, T + 1, H, W)
+
+    if u_faces_obs.shape != expected_u_shape:
+        raise ValueError(
+            f"u_faces_obs shape mismatch in worker: expected {expected_u_shape}, got {u_faces_obs.shape}"
+        )
+    if v_faces_obs.shape != expected_v_shape:
+        raise ValueError(
+            f"v_faces_obs shape mismatch in worker: expected {expected_v_shape}, got {v_faces_obs.shape}"
+        )
+    if p_obs.shape != expected_p_shape:
+        raise ValueError(
+            f"p_obs shape mismatch in worker: expected {expected_p_shape}, got {p_obs.shape}"
         )
 
-        if uvp_obs is None:
-            raise RuntimeError("UVP observations are required from generator, got None")
-        uvp_obs = np.asarray(uvp_obs, dtype=np.float32)
-        expected_obs_shape = (count, T + 1, 3, H, W)
-        if uvp_obs.shape != expected_obs_shape:
-            raise ValueError(
-                f"uvp_obs shape mismatch in worker: expected {expected_obs_shape}, got {uvp_obs.shape}"
-            )
-        # Policy: include initial and post-step observations in generator output (T+1),
-        # but train VAE/LDM on coarse intervals only using the first T frames.
-        learned_x = uvp_obs[:, :-1].astype(np.float32)
+    # Keep exactly T learned frames.
+    u_faces_t = u_faces_obs[:, :-1]   # (B,T,H,W+1)
+    v_faces_t = v_faces_obs[:, :-1]   # (B,T,H+1,W)
+    p_obs = p_obs[:, :-1]             # (B,T,H,W)
 
-    elif field_kind == "uv_faces":
-        payload = generate_ns_dataset_chunk(
-            B=count,
-            nx=W,
-            ny=H,
-            T_expected=T,
-            seed=seed,
-            store_uvp=True,
-            store_uv_faces=True,
-            return_payload=True,
-            progress=False,  # IMPORTANT: no tqdm in workers
+    fluid_mask = ~mask[:, 0].astype(bool)   # (B,H,W)
+    p_centered = p_obs.copy()
+    for i in range(count):
+        fm = fluid_mask[i]
+        for t_idx in range(p_centered.shape[1]):
+            vals = p_centered[i, t_idx][fm]
+            if vals.size > 0:
+                p_centered[i, t_idx][fm] -= vals.mean()
+            p_centered[i, t_idx][~fm] = 0.0
+    p_obs = p_centered
+
+    packed_list = []
+    for i in range(count):
+        packed_i = pack_uv_faces_and_pressure(
+            u_faces_t[i],
+            v_faces_t[i],
+            p_obs[i],
+            pad_to_hw=face_pack_pad_to_hw,
+            pad_multiple=face_pack_pad_multiple,
+            dtype=np.float32,
         )
-        mask = np.asarray(payload["mask"], dtype=np.uint8)
-        sdf = np.asarray(payload["sdf"], dtype=np.float32)
-        params_list = payload["params_list"]
-        uvp_obs = payload.get("uvp_obs", None)
-        u_faces_obs = payload.get("u_faces_obs", None)
-        v_faces_obs = payload.get("v_faces_obs", None)
-
-        if uvp_obs is None:
-            raise RuntimeError("Expected uvp_obs in face-mode payload, got None")
-        if u_faces_obs is None:
-            raise RuntimeError("Expected u_faces_obs in face-mode payload, got None")
-        if v_faces_obs is None:
-            raise RuntimeError("Expected v_faces_obs in face-mode payload, got None")
-
-        uvp_obs = np.asarray(uvp_obs, dtype=np.float32)
-        u_faces_obs = np.asarray(u_faces_obs, dtype=np.float32)
-        v_faces_obs = np.asarray(v_faces_obs, dtype=np.float32)
-
-        expected_uvp_shape = (count, T + 1, 3, H, W)
-        if uvp_obs.shape != expected_uvp_shape:
-            raise ValueError(
-                f"uvp_obs shape mismatch in worker: expected {expected_uvp_shape}, got {uvp_obs.shape}"
-            )
-
-        expected_u_shape = (count, T + 1, H, W + 1)
-        expected_v_shape = (count, T + 1, H + 1, W)
-        if u_faces_obs.shape != expected_u_shape:
-            raise ValueError(
-                f"u_faces_obs shape mismatch in worker: expected {expected_u_shape}, got {u_faces_obs.shape}"
-            )
-        if v_faces_obs.shape != expected_v_shape:
-            raise ValueError(
-                f"v_faces_obs shape mismatch in worker: expected {expected_v_shape}, got {v_faces_obs.shape}"
-            )
-
-        u_faces_t = u_faces_obs[:, :-1]
-        v_faces_t = v_faces_obs[:, :-1]
-        p_obs = uvp_obs[:, :-1, 2].astype(np.float32)
-        packed_list = []
-        for i in range(count):
-            packed_i, _pack_meta = pack_uv_faces_to_canvas(
-                u_faces_t[i],
-                v_faces_t[i],
-                pad_to_hw=face_pack_pad_to_hw,
-                pad_multiple=face_pack_pad_multiple,
-            )
-            packed_list.append(packed_i)
-        learned_x = np.stack(packed_list, axis=0).astype(np.float32)
-    
-    elif field_kind == "uv_faces_p":
-        payload = generate_ns_dataset_chunk(
-            B=count,
-            nx=W,
-            ny=H,
-            T_expected=T,
-            seed=seed,
-            store_uvp=True,
-            store_uv_faces=True,
-            return_payload=True,
-            progress=False,
-            max_tries_factor=50,
-        )
-
-        mask = np.asarray(payload["mask"], dtype=np.uint8)
-        sdf = np.asarray(payload["sdf"], dtype=np.float32)
-        params_list = payload["params_list"]
-
-        u_faces_obs = payload.get("u_faces_obs", None)
-        v_faces_obs = payload.get("v_faces_obs", None)
-        p_obs = payload.get("p_obs", None)
-
-        if u_faces_obs is None:
-            raise RuntimeError("Expected u_faces_obs in uv_faces_p payload, got None")
-        if v_faces_obs is None:
-            raise RuntimeError("Expected v_faces_obs in uv_faces_p payload, got None")
-        if p_obs is None:
-            raise RuntimeError("Expected p_obs in uv_faces_p payload, got None")
-
-        u_faces_obs = np.asarray(u_faces_obs, dtype=np.float32)   # (B,T+1,H,W+1)
-        v_faces_obs = np.asarray(v_faces_obs, dtype=np.float32)   # (B,T+1,H+1,W)
-        p_obs = np.asarray(p_obs, dtype=np.float32)               # (B,T+1,H,W)
-
-        expected_u_shape = (count, T + 1, H, W + 1)
-        expected_v_shape = (count, T + 1, H + 1, W)
-        expected_p_shape = (count, T + 1, H, W)
-
-        if u_faces_obs.shape != expected_u_shape:
-            raise ValueError(
-                f"u_faces_obs shape mismatch in worker: expected {expected_u_shape}, got {u_faces_obs.shape}"
-            )
-        if v_faces_obs.shape != expected_v_shape:
-            raise ValueError(
-                f"v_faces_obs shape mismatch in worker: expected {expected_v_shape}, got {v_faces_obs.shape}"
-            )
-        if p_obs.shape != expected_p_shape:
-            raise ValueError(
-                f"p_obs shape mismatch in worker: expected {expected_p_shape}, got {p_obs.shape}"
-            )
-
-        # Keep exactly T learned frames, same policy as other branches
-        u_faces_t = u_faces_obs[:, :-1]   # (B,T,H,W+1)
-        v_faces_t = v_faces_obs[:, :-1]   # (B,T,H+1,W)
-        p_obs = p_obs[:, :-1]             # (B,T,H,W)
-
-        fluid_mask = ~mask[:, 0].astype(bool)   # (B,H,W)
-
-        p_centered = p_obs.copy()
-        for i in range(count):
-            fm = fluid_mask[i]
-            for t_idx in range(p_centered.shape[1]):
-                vals = p_centered[i, t_idx][fm]
-                if vals.size > 0:
-                    p_centered[i, t_idx][fm] -= vals.mean()
-                p_centered[i, t_idx][~fm] = 0.0
-
-        p_obs = p_centered   # <- important
-
-        packed_list = []
-        for i in range(count):
-            packed_i = pack_uv_faces_and_pressure(
-                u_faces_t[i],
-                v_faces_t[i],
-                p_obs[i],
-                pad_to_hw=face_pack_pad_to_hw,
-                pad_multiple=face_pack_pad_multiple,
-                dtype=np.float32,
-            )
-            packed_list.append(packed_i)
-
-        learned_x = np.stack(packed_list, axis=0).astype(np.float32)
+        packed_list.append(packed_i)
+    learned_x = np.stack(packed_list, axis=0).astype(np.float32)
 
     if direct_write:
         if x_path is None or mask_path is None or sdf_path is None:
             raise ValueError("direct_write=True requires x_path/mask_path/sdf_path")
-        if field_kind in {"uv_faces", "uv_faces_p"} and p_path is None:
-            raise ValueError(f"direct_write=True with field_kind='{field_kind}' requires p_path")
+        if p_path is None:
+            raise ValueError("direct_write=True requires p_path for uv_faces_p")
+
         x_mm = np.lib.format.open_memmap(x_path, mode="r+")
         mask_mm = np.lib.format.open_memmap(mask_path, mode="r+")
         sdf_mm = np.lib.format.open_memmap(sdf_path, mode="r+")
+        p_mm = np.lib.format.open_memmap(p_path, mode="r+")
 
         n = int(learned_x.shape[0])
         x_mm[start: start + n] = learned_x
         mask_mm[start: start + n] = mask
         sdf_mm[start: start + n] = sdf
-        if field_kind in {"uv_faces", "uv_faces_p"}:
-            p_mm = np.lib.format.open_memmap(p_path, mode="r+")
-            p_mm[start: start + n] = p_obs
-            p_mm.flush()
+        p_mm[start: start + n] = p_obs
 
         x_mm.flush()
         mask_mm.flush()
         sdf_mm.flush()
+        p_mm.flush()
         return start, n, params_list
 
     return start, learned_x, mask, sdf, params_list, p_obs
@@ -746,36 +768,18 @@ def _resolve_field_metadata(
     face_pack_pad_multiple: int | None,
 ) -> dict:
     fk = str(field_kind).lower()
+    if fk != "uv_faces_p":
+        raise ValueError(f"Only field_kind='uv_faces_p' is supported, got '{field_kind}'")
     native_hw = [int(H), int(W)]
-
-    if fk == "uvp_obs":
-        C = 3
-        channel_names = ["u", "v", "p"]
-        canvas_hw = [int(H), int(W)]
-    elif fk == "uv_faces":
-        C = 2
-        channel_names = ["u_face", "v_face"]
-        Hp, Wp = resolve_face_canvas_hw(
-            H,
-            W,
-            pad_to_hw=face_pack_pad_to_hw,
-            pad_multiple=face_pack_pad_multiple,
-        )
-        canvas_hw = [int(Hp), int(Wp)]
-    elif fk == "uv_faces_p":
-        C = 3
-        channel_names = ["u_face", "v_face", "p_center"]
-        Hp, Wp = resolve_face_canvas_hw(
-            H,
-            W,
-            pad_to_hw=face_pack_pad_to_hw,
-            pad_multiple=face_pack_pad_multiple,
-        )
-        canvas_hw = [int(Hp), int(Wp)]
-    else:
-        raise ValueError(
-            f"Unknown field_kind='{field_kind}', expected 'uvp_obs', 'uv_faces', or 'uv_faces_p'"
-        )
+    C = 3
+    channel_names = ["u_face", "v_face", "p_center"]
+    Hp, Wp = resolve_face_canvas_hw(
+        H,
+        W,
+        pad_to_hw=face_pack_pad_to_hw,
+        pad_multiple=face_pack_pad_multiple,
+    )
+    canvas_hw = [int(Hp), int(Wp)]
 
     return {
         "field_kind": fk,
@@ -893,7 +897,7 @@ def _validate_cached_arrays(
     if len(params_list) != B:
         raise ValueError(f"Cached params_list length mismatch: expected {B}, got {len(params_list)}")
 
-    if req_fk in {"uv_faces", "uv_faces_p"}:
+    if req_fk == "uv_faces_p":
         has_p_obs = bool(meta.get("has_p_obs", False))
         if not has_p_obs:
             raise ValueError(f"Cached metadata indicates missing p_obs for {req_fk} cache")
@@ -923,8 +927,8 @@ def load_or_generate_ns_data(
     T: int,
     H: int,
     W: int,
-    cache_name: str = "ns_uvp_obs_v1",
-    field_kind: str = "uvp_obs",
+    cache_name: str = "ns_uv_faces_p_pad160_varnu_re080_250_u055_090_r075_105_ss1",
+    field_kind: str = "uv_faces_p",
     face_pack_pad_to_hw: tuple[int, int] | None = None,
     face_pack_pad_multiple: int | None = None,
     generation_chunk_size: int = 8,
@@ -939,21 +943,10 @@ def load_or_generate_ns_data(
     mp_fallback_to_sequential: bool = True,
     return_pressure: bool = False,
 ):
-    """
-        Cache format:
-            UVP mode raw_x.npy:      (B,T,3,H,W) float32 [u,v,p]
-            UV faces mode raw_x.npy: (B,T,2,Hp,Wp) float32 [u_face,v_face]
-      raw_mask.npy: (B,1,H,W)   uint8
-      raw_sdf.npy:  (B,1,H,W)   float32
-      params_list.pkl
-      meta.json
-
-    Returns:
-            Default (backward-compatible): raw_x, raw_mask, raw_sdf, params_list
-            If return_pressure=True: raw_x, raw_mask, raw_sdf, params_list, raw_p
-                - raw_p is (B,T,H,W) float32 for field_kind='uv_faces'
-                - raw_p is None for field_kind='uvp_obs'
-    """
+    # Cache format (uv_faces_p only):
+    # raw_x.npy (B,T,3,Hp,Wp), raw_mask.npy (B,1,H,W), raw_sdf.npy (B,1,H,W),
+    # p_obs.npy (B,T,H,W), params_list.pkl, meta.json.
+    # Returns raw_x/raw_mask/raw_sdf/params_list, and raw_p when return_pressure=True.
 
     data_dir = os.path.join(data_root, f"{cache_name}_{H}x{W}_T{T}_B{B}")
     os.makedirs(data_dir, exist_ok=True)
@@ -978,7 +971,7 @@ def load_or_generate_ns_data(
     C = int(requested_meta["C"])
 
     # fast path
-    p_required = requested_meta["field_kind"] in {"uv_faces", "uv_faces_p"}
+    p_required = True
     has_cache = (
         os.path.exists(x_path)
         and os.path.exists(mask_path)
@@ -1019,10 +1012,7 @@ def load_or_generate_ns_data(
     raw_x_mm = np.lib.format.open_memmap(x_path, mode="w+", dtype=np.float32, shape=expected_shape)
     raw_mask_mm = np.lib.format.open_memmap(mask_path, mode="w+", dtype=np.uint8, shape=(B, 1, H, W))
     raw_sdf_mm = np.lib.format.open_memmap(sdf_path, mode="w+", dtype=np.float32, shape=(B, 1, H, W))
-    raw_p_mm = (
-        np.lib.format.open_memmap(p_path, mode="w+", dtype=np.float32, shape=(B, T, H, W))
-        if requested_meta["field_kind"] in {"uv_faces", "uv_faces_p"} else None
-    )
+    raw_p_mm = np.lib.format.open_memmap(p_path, mode="w+", dtype=np.float32, shape=(B, T, H, W))
 
     chunk = max(1, int(generation_chunk_size))
 
@@ -1058,15 +1048,13 @@ def load_or_generate_ns_data(
             raw_x_mm[start: start + n] = F
             raw_mask_mm[start: start + n] = mask
             raw_sdf_mm[start: start + n] = sdf
-            if raw_p_mm is not None:
-                raw_p_mm[start: start + n] = p_obs
+            raw_p_mm[start: start + n] = p_obs
             params_list_all[start: start + n] = params_chunk
 
             raw_x_mm.flush()
             raw_mask_mm.flush()
             raw_sdf_mm.flush()
-            if raw_p_mm is not None:
-                raw_p_mm.flush()
+            raw_p_mm.flush()
 
             filled_local += n
             print(f"[ns_gen] filled {filled_local}/{B} (sequential)", flush=True)
@@ -1163,13 +1151,11 @@ def load_or_generate_ns_data(
                             raw_x_mm[start: start + n] = F
                             raw_mask_mm[start: start + n] = mask
                             raw_sdf_mm[start: start + n] = sdf
-                            if raw_p_mm is not None:
-                                raw_p_mm[start: start + n] = p_obs
+                            raw_p_mm[start: start + n] = p_obs
                             raw_x_mm.flush()
                             raw_mask_mm.flush()
                             raw_sdf_mm.flush()
-                            if raw_p_mm is not None:
-                                raw_p_mm.flush()
+                            raw_p_mm.flush()
 
                         params_list_all[start: start + n] = params_chunk
 
@@ -1214,9 +1200,9 @@ def load_or_generate_ns_data(
                     if face_pack_pad_to_hw is not None else None
                 ),
                 "face_pack_pad_multiple": int(face_pack_pad_multiple) if face_pack_pad_multiple is not None else None,
-                "uvp_crop_policy": "uvp_obs[:, :-1]",
-                "has_p_obs": bool(requested_meta["field_kind"] in {"uv_faces", "uv_faces_p"}),
-                "p_obs_shape": [int(B), int(T), int(H), int(W)] if requested_meta["field_kind"] in {"uv_faces", "uv_faces_p"} else None,
+                "uvp_crop_policy": "p_obs/u_faces_obs/v_faces_obs[:, :-1]",
+                "has_p_obs": True,
+                "p_obs_shape": [int(B), int(T), int(H), int(W)],
             },
             f,
             indent=2
@@ -1225,7 +1211,7 @@ def load_or_generate_ns_data(
     raw_x = np.load(x_path, mmap_mode="r")
     raw_mask = np.load(mask_path, mmap_mode="r")
     raw_sdf = np.load(sdf_path, mmap_mode="r")
-    raw_p = np.load(p_path, mmap_mode="r") if requested_meta["field_kind"] in {"uv_faces", "uv_faces_p"} else None
+    raw_p = np.load(p_path, mmap_mode="r")
     if return_pressure:
         return raw_x, raw_mask, raw_sdf, params_list_all, raw_p
     return raw_x, raw_mask, raw_sdf, params_list_all

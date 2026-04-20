@@ -94,6 +94,130 @@ def make_latent_unnorm_fn(dm_ckpt: dict, device: torch.device):
     return unnorm
 
 
+def infer_ns_cond_dims_from_ckpt(dm_ckpt: dict) -> tuple[int, int]:
+    cond_meta = dm_ckpt.get("conditioning", {})
+    c_map = cond_meta.get("cond_map_channels", None)
+    c_vec = cond_meta.get("cond_vec_dim", None)
+    if c_map is not None and c_vec is not None:
+        return int(c_map), int(c_vec)
+
+    sd = dm_ckpt.get("state_dict", {})
+
+    c_map = None
+    w_map = sd.get("net.cond_map_proj2d.weight", None)
+    if isinstance(w_map, torch.Tensor) and w_map.ndim == 4:
+        c_map = int(w_map.shape[1])
+
+    c_vec = None
+    w_vec = sd.get("net.cond_vec_mlp.0.weight", None)
+    if isinstance(w_vec, torch.Tensor) and w_vec.ndim == 2:
+        c_vec = int(w_vec.shape[1])
+
+    if c_map is None:
+        c_map = 5
+    if c_vec is None:
+        c_vec = 3
+    return int(c_map), int(c_vec)
+
+
+def infer_vae_arch_from_ckpt(ckpt: dict) -> dict:
+    sd = ckpt.get("state_dict", {})
+
+    latent_dim = ckpt.get("latent_dim", None)
+    if latent_dim is None and "encoder.to_mu.weight" in sd:
+        latent_dim = int(sd["encoder.to_mu.weight"].shape[0])
+    if latent_dim is None:
+        raise KeyError("Could not infer latent_dim from VAE checkpoint")
+
+    in_ch = ckpt.get("in_ch", None)
+    if in_ch is None and "encoder.enc.0.weight" in sd:
+        in_ch = int(sd["encoder.enc.0.weight"].shape[1])
+    if in_ch is None and "encoder.conv.0.weight" in sd:
+        in_ch = int(sd["encoder.conv.0.weight"].shape[1])
+    if in_ch is None:
+        raise KeyError("Could not infer in_ch from VAE checkpoint")
+
+    out_ch = ckpt.get("out_ch", None)
+    if out_ch is None and "decoder.dec.4.weight" in sd:
+        out_ch = int(sd["decoder.dec.4.weight"].shape[0])
+    if out_ch is None:
+        out_ch = int(in_ch)
+
+    base_ch = ckpt.get("base_ch", None)
+    if base_ch is None and "encoder.conv.0.weight" in sd:
+        base_ch = int(sd["encoder.conv.0.weight"].shape[0])
+    if base_ch is None:
+        base_ch = 32
+
+    num_downsamples = ckpt.get("num_downsamples", None)
+    if num_downsamples is None:
+        enc_conv_ws = [k for k in sd.keys() if k.startswith("encoder.conv") and k.endswith(".weight")]
+        if enc_conv_ws:
+            num_downsamples = int(len(enc_conv_ws))
+        else:
+            num_downsamples = 2
+
+    return {
+        "latent_dim": int(latent_dim),
+        "in_ch": int(in_ch),
+        "out_ch": int(out_ch),
+        "base_ch": int(base_ch),
+        "num_downsamples": int(num_downsamples),
+    }
+
+
+def infer_unet_channels_from_dm_ckpt(dm_ckpt: dict) -> list[int]:
+    sd = dm_ckpt.get("state_dict", {})
+
+    out: list[int] = []
+    i = 0
+    while True:
+        k = f"net.down_blocks.{i}.0.conv2.weight"
+        w = sd.get(k, None)
+        if not isinstance(w, torch.Tensor):
+            break
+        out.append(int(w.shape[0]))
+        i += 1
+
+    if out:
+        return out
+
+    return [96, 128, 128, 256]
+
+
+def adapt_cond_to_dims(cond: dict[str, torch.Tensor], cond_map_channels: int, cond_vec_dim: int) -> dict[str, torch.Tensor]:
+    out = {k: v for k, v in cond.items()}
+
+    maps = out.get("maps", None)
+    if maps is not None:
+        cm = int(maps.shape[1])
+        if cm > cond_map_channels:
+            maps = maps[:, :cond_map_channels]
+        elif cm < cond_map_channels:
+            pad = torch.zeros(
+                maps.shape[0],
+                cond_map_channels - cm,
+                maps.shape[2],
+                maps.shape[3],
+                dtype=maps.dtype,
+                device=maps.device,
+            )
+            maps = torch.cat([maps, pad], dim=1)
+        out["maps"] = maps
+
+    vec = out.get("vec", None)
+    if vec is not None:
+        cv = int(vec.shape[1])
+        if cv > cond_vec_dim:
+            vec = vec[:, :cond_vec_dim]
+        elif cv < cond_vec_dim:
+            pad = torch.zeros(vec.shape[0], cond_vec_dim - cv, dtype=vec.dtype, device=vec.device)
+            vec = torch.cat([vec, pad], dim=1)
+        out["vec"] = vec
+
+    return out
+
+
 def karras_sigmas(sigma_min: float, sigma_max: float, steps: int, rho: float, device) -> torch.Tensor:
     if steps <= 0:
         raise ValueError("steps must be > 0")
@@ -113,23 +237,26 @@ def build_dm(dm_ckpt_path: str, device: torch.device):
         )
 
     T = int(dm_ckpt["T"])
-    input_dims = tuple(dm_ckpt["edm"]["input_dims"])   # (64, T, H_lat, W_lat)
+    input_dims = tuple(dm_ckpt["edm"]["input_dims"])   # (latent_dim, T, H_lat, W_lat)
+    latent_dim = int(input_dims[0])
     latent_hw = int(input_dims[2])
+    cond_map_channels, cond_vec_dim = infer_ns_cond_dims_from_ckpt(dm_ckpt)
+    unet_channels = infer_unet_channels_from_dm_ckpt(dm_ckpt)
 
     sig_embed = SigmaEmbedderSinCos(512)
     unet = Unet(
         in_dim=latent_hw,
-        in_ch=64,
-        out_ch=64,
+        in_ch=latent_dim,
+        out_ch=latent_dim,
         seq_len=T,
         temb_ch=512,
         sig_embed=sig_embed,
-        channels=[64, 128, 128, 128],
+        channels=unet_channels,
         attn_resolutions=[20, 10, 5],
         num_res_blocks=1,
         dropout=0.1,
-        cond_map_channels=5,
-        cond_vec_dim=3,
+        cond_map_channels=cond_map_channels,
+        cond_vec_dim=cond_vec_dim,
         cond_adapter_cls=NSCondAdapter,
     ).to(device)
 
@@ -155,7 +282,14 @@ def build_vae(vae_ckpt_path: str, device: torch.device):
             f"This precompute script currently expects a uv_faces_p VAE checkpoint, got '{field_kind}'"
         )
 
-    vae = VAE3D(latent_dim=64, in_ch=3, out_ch=3, base_ch=32, num_downsamples=2).to(device)
+    vae_arch = infer_vae_arch_from_ckpt(vae_ckpt)
+    vae = VAE3D(
+        latent_dim=vae_arch["latent_dim"],
+        in_ch=vae_arch["in_ch"],
+        out_ch=vae_arch["out_ch"],
+        base_ch=vae_arch["base_ch"],
+        num_downsamples=vae_arch["num_downsamples"],
+    ).to(device)
     vae.load_state_dict(vae_ckpt["state_dict"])
     vae.eval()
     for p in vae.parameters():
@@ -203,14 +337,14 @@ def packed_uv_faces_p_bcthw_to_native_canvas(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dm_ckpt", type=str, required=True)
+    ap.add_argument("--dm_ckpt", type=str, default="checkpoints/unet3d_ns_lat64_20260417-054400.pt")
     ap.add_argument("--out_dir", type=str, required=True)
     ap.add_argument("--B", type=int, default=4096)
-    ap.add_argument("--batch_size", type=int, default=2)
+    ap.add_argument("--batch_size", type=int, default=64)
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--karras_rho", type=float, default=7.0)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--num_workers", type=int, default=0)
+    ap.add_argument("--num_workers", type=int, default=8)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -229,6 +363,7 @@ def main():
             pass
 
     model, dm_ckpt = build_dm(args.dm_ckpt, device=device)
+    cond_map_channels, cond_vec_dim = infer_ns_cond_dims_from_ckpt(dm_ckpt)
 
     vae_ckpt_path = dm_ckpt["vae_ckpt"]
     vae, vae_ckpt = build_vae(vae_ckpt_path, device=device)
@@ -311,13 +446,13 @@ def main():
         os.path.join(args.out_dir, "cond_maps.npy"),
         mode="w+",
         dtype=np.float32,
-        shape=(B_data, 5, H, W),
+        shape=(B_data, cond_map_channels, H, W),
     )
     cond_vec_mm = np.lib.format.open_memmap(
         os.path.join(args.out_dir, "cond_vec.npy"),
         mode="w+",
         dtype=np.float32,
-        shape=(B_data, 3),
+        shape=(B_data, cond_vec_dim),
     )
     raw_mask_mm = np.lib.format.open_memmap(
         os.path.join(args.out_dir, "raw_mask.npy"),
@@ -379,7 +514,7 @@ def main():
     )
 
     cursor = 0
-    latent_input_dims = tuple(dm_ckpt["edm"]["input_dims"])  # (64,T,H_lat,W_lat)
+    latent_input_dims = tuple(dm_ckpt["edm"]["input_dims"])  # (latent_dim,T,H_lat,W_lat)
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(dl):
@@ -388,6 +523,7 @@ def main():
 
             x0_trans = x0_trans.to(device, non_blocking=True)
             cond = {k: v.to(device, non_blocking=True) for k, v in cond.items()}
+            cond = adapt_cond_to_dims(cond, cond_map_channels=cond_map_channels, cond_vec_dim=cond_vec_dim)
 
             xt0 = torch.randn((bsz, *latent_input_dims), device=device) * sigmas[0]
             z_gen = edm_heun_sampler(
@@ -470,6 +606,8 @@ def main():
                 "cache_name": cache_name,
                 "face_pack_pad_to_hw": face_pack_pad_to_hw,
                 "face_pack_pad_multiple": face_pack_pad_multiple,
+                "cond_map_channels": int(cond_map_channels),
+                "cond_vec_dim": int(cond_vec_dim),
             },
             f,
         )

@@ -11,6 +11,7 @@ from .ns_dm_utils import (
     DMBundle,
     karras_sigmas,
     inverse_transform_tensor,
+    adapt_cond_to_model_dims,
 )
 
 # ============================================================
@@ -142,10 +143,22 @@ def generate_synthetic_packed_sequence_pair(
     sdf_1hw = np.asarray(sdf, dtype=np.float32)
 
     cond_np = build_cond_from_params_ns(params, mask=mask_1hw, sdf=sdf_1hw)
-    cond_dm = {
+    cond_base = {
         "maps": cond_np["maps"].unsqueeze(0).to(device),
         "vec": cond_np["vec"].unsqueeze(0).to(device),
     }
+
+    cond_dm = adapt_cond_to_model_dims(
+        cond_base,
+        cond_map_channels=int(bundle.cond_map_channels),
+        cond_vec_dim=int(bundle.cond_vec_dim),
+    )
+
+    cond_corr = adapt_cond_to_model_dims(
+        cond_base,
+        cond_map_channels=int(corrector_bundle.model.cfg.cond_map_ch),
+        cond_vec_dim=int(corrector_bundle.model.cfg.cond_vec_dim),
+    )
 
     sigmas_gen = karras_sigmas(
         sigma_min=bundle.sigma_min,
@@ -161,7 +174,11 @@ def generate_synthetic_packed_sequence_pair(
     else:
         H_actual, W_actual = bundle.H, bundle.W
 
-    z_shape = (1, 64, bundle.T, H_actual // 4, W_actual // 4)
+    latent_c = int(bundle.model.input_dims[0])
+    latent_t = int(bundle.model.input_dims[1])
+    latent_h = int(bundle.model.input_dims[2])
+    latent_w = int(bundle.model.input_dims[3])
+    z_shape = (1, latent_c, latent_t, latent_h, latent_w)
     xt0 = torch.randn(z_shape, device=device) * sigmas_gen[0]
 
     with torch.no_grad():
@@ -185,7 +202,7 @@ def generate_synthetic_packed_sequence_pair(
             H=bundle.H,
             W=bundle.W,
         )
-        field_corr = corrector_bundle.model(field_native, cond_dm)
+        field_corr = corrector_bundle.model(field_native, cond_corr)
 
         obstacle_mask_t = torch.as_tensor(mask_1hw[0].astype(bool), device=device).unsqueeze(0)  # (1,H,W)
         field_corr = canonicalize_pressure_in_native_canvas(
