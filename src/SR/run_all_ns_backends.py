@@ -6,7 +6,6 @@ import os
 from src.SR.ns_utils.ns_experiment_runner import NSCommonArgs
 from src.SR.DEAP.ns_sparsity_deap import DEAPArgs, run_ns_deap_experiment
 from src.SR.GPLearn.ns_sparsity_gplearn import GPLearnArgs, run_ns_gplearn_experiment
-from src.SR.PythonSR.ns_sparsity_pysr import PySRArgs, run_ns_pysr_experiment
 
 
 def _parse_backends(text: str) -> list[str]:
@@ -176,6 +175,8 @@ def main() -> None:
         summaries.append(run_ns_gplearn_experiment(common_args=common_args, backend_args=backend_args))
 
     if "pysr" in backends:
+        from src.SR.PythonSR.ns_sparsity_pysr import PySRArgs, run_ns_pysr_experiment
+
         csv_out = os.path.join(args.out_dir, f"ns_pysr_{args.equation}_{args.split}.csv")
         eq_out = os.path.join(args.out_dir, f"ns_pysr_{args.equation}_{args.split}_equations.csv")
         common_args = _make_common_args(args, csv_out=csv_out, equations_csv_out=eq_out)

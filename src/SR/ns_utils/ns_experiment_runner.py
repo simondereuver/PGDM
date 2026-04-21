@@ -18,7 +18,9 @@ from ..common_utils.experiment_utils import (
 )
 from ..common_utils.recovery_utils import expected_terms_from_equation
 from ..common_utils.frame_selection import (
+    FrameSelectionSpec,
     build_frame_selection_specs,
+    get_removed_from_kept,
     parse_int_list,
     parse_keep_n_real_list,
     parse_remove_every_list,
@@ -170,6 +172,70 @@ def _build_ns_track_fields(variant) -> dict[str, Any]:
     }
 
 
+def _get_uniform_kept_frame_indices_ns(total_t: int, n_keep: int) -> np.ndarray:
+    if n_keep < 0:
+        raise ValueError(f"n_keep must be >= 0, got {n_keep}")
+    if n_keep == 0:
+        return np.asarray([], dtype=np.int64)
+    if n_keep > total_t:
+        raise ValueError(f"n_keep {n_keep} exceeds total_t {total_t}")
+    if n_keep == total_t:
+        return np.arange(total_t, dtype=np.int64)
+
+    # NS-only policy: use interior anchors to avoid endpoint splice artifacts
+    # in temporal derivatives used as SR targets.
+    raw = np.linspace(0, total_t - 1, num=n_keep + 2)[1:-1]
+    idx = np.round(raw).astype(np.int64)
+    idx = np.clip(idx, 0, total_t - 1)
+
+    used = set()
+    out: list[int] = []
+    for i in idx.tolist():
+        if i not in used:
+            used.add(i)
+            out.append(int(i))
+
+    if len(out) < n_keep:
+        for i in range(total_t):
+            if i not in used:
+                out.append(i)
+                used.add(i)
+            if len(out) == n_keep:
+                break
+
+    return np.asarray(sorted(out), dtype=np.int64)
+
+
+def _build_ns_frame_selection_specs(
+    *,
+    total_t: int,
+    remove_every_list: list[int],
+    keep_n_real_list: list[int],
+) -> list[FrameSelectionSpec]:
+    if keep_n_real_list:
+        specs: list[FrameSelectionSpec] = []
+        for k in keep_n_real_list:
+            kept_idx = _get_uniform_kept_frame_indices_ns(total_t, int(k))
+            removed_idx = get_removed_from_kept(total_t, kept_idx)
+            label = "generated_only" if int(k) == 0 else f"keep_{int(k)}_uniform_interior"
+            specs.append(
+                FrameSelectionSpec(
+                    mode="keep_n_real",
+                    value=int(k),
+                    kept_idx=kept_idx,
+                    removed_idx=removed_idx,
+                    label=label,
+                )
+            )
+        return specs
+
+    return build_frame_selection_specs(
+        total_t=total_t,
+        remove_every_list=remove_every_list,
+        keep_n_real_list=keep_n_real_list,
+    )
+
+
 def run_ns_experiment(
     *,
     common_args: NSCommonArgs,
@@ -215,7 +281,7 @@ def run_ns_experiment(
     else:
         remove_every_list = parse_remove_every_list(common_args.remove_every_list, int(bundle.T))
 
-    frame_specs = build_frame_selection_specs(
+    frame_specs = _build_ns_frame_selection_specs(
         total_t=int(bundle.T),
         remove_every_list=remove_every_list,
         keep_n_real_list=keep_n_real_list,

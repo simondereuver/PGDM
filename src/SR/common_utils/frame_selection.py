@@ -27,8 +27,8 @@ def parse_keep_n_real_list(text: str | None, total_t: int) -> list[int]:
     out: list[int] = []
     seen = set()
     for k in vals:
-        if k < 2:
-            raise ValueError(f"keep_n_real must be >= 2, got {k}")
+        if k < 0:
+            raise ValueError(f"keep_n_real must be >= 0, got {k}")
         if k > total_t:
             raise ValueError(f"keep_n_real {k} exceeds total timesteps {total_t}")
         if k not in seen:
@@ -75,8 +75,10 @@ class FrameSelectionSpec:
 
 
 def get_uniform_kept_frame_indices(total_t: int, n_keep: int) -> np.ndarray:
-    if n_keep < 2:
-        raise ValueError(f"n_keep must be >= 2, got {n_keep}")
+    if n_keep < 0:
+        raise ValueError(f"n_keep must be >= 0, got {n_keep}")
+    if n_keep == 0:
+        return np.asarray([], dtype=np.int64)
     if n_keep > total_t:
         raise ValueError(f"n_keep {n_keep} exceeds total_t {total_t}")
 
@@ -146,13 +148,14 @@ def build_frame_selection_specs(
         for k in keep_n_real_list:
             kept_idx = get_uniform_kept_frame_indices(total_t, int(k))
             removed_idx = get_removed_from_kept(total_t, kept_idx)
+            label = "generated_only" if int(k) == 0 else f"keep_{int(k)}_uniform"
             specs.append(
                 FrameSelectionSpec(
                     mode="keep_n_real",
                     value=int(k),
                     kept_idx=kept_idx,
                     removed_idx=removed_idx,
-                    label=f"keep_{int(k)}_uniform",
+                    label=label,
                 )
             )
         return specs
