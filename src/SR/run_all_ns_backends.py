@@ -43,6 +43,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seeds", type=str, default="0,1,2")
     p.add_argument("--remove-every-list", type=str, default="")
     p.add_argument("--keep-n-real-list", type=str, default="")
+    p.add_argument(
+        "--keep-n-real-policy",
+        type=str,
+        default="interior_uniform",
+        choices=["interior_uniform", "full_range_uniform"],
+    )
     p.add_argument("--budget-mode", type=str, default="matched", choices=["matched", "independent"])
     p.add_argument("--crop-h", type=int, default=64)
     p.add_argument("--crop-w", type=int, default=64)
@@ -110,6 +116,7 @@ def _make_common_args(args, *, csv_out: str, equations_csv_out: str) -> NSCommon
         seeds=str(args.seeds),
         remove_every_list=str(args.remove_every_list),
         keep_n_real_list=str(args.keep_n_real_list),
+        keep_n_real_policy=str(args.keep_n_real_policy),
         budget_mode=str(args.budget_mode),
         crop_h=int(args.crop_h),
         crop_w=int(args.crop_w),

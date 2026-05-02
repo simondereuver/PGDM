@@ -9,8 +9,11 @@ import pandas as pd
 
 try:
     from .recovery_utils import evaluate_heat_exact_recovery
-except Exception:  # pragma: no cover - optional recovery diagnostics dependency path
-    evaluate_heat_exact_recovery = None
+except Exception:
+    try:
+        from src.SR.common_utils.recovery_utils import evaluate_heat_exact_recovery
+    except Exception:
+        evaluate_heat_exact_recovery = None
 
 
 HEAT_METRICS = [
@@ -28,7 +31,57 @@ NS_METRICS = [
     "r2_clipped",
     "n_expected_terms_present",
     "all_expected_terms_present",
+    "is_affine_in_true_library",
+    "exact_support_recovery",
+    "exact_equation_recovery",
+    "recovered_coef_x0",
+    "recovered_coef_x1",
+    "recovered_coef_x2",
+    "recovered_coef_x3",
+    "recovered_bias",
+    "coef_x0_abs_error",
+    "coef_x1_abs_error",
+    "coef_x2_abs_error",
+    "coef_x3_abs_error",
+    "coef_x3_rel_error",
+    "coef_l1_error",
+    "coef_l2_error",
+    "bias_abs_error",
+    "n_extra_terms",
+    "true_x3_coeff",
+    "effective_x3_coeff",
+    "effective_x3_coeff_abs_error",
+    "effective_x3_coeff_rel_error",
+    "x3_coeff_abs_error",
+    "x3_coeff_rel_error",
+    "true_form_fit_mse",
+    "true_form_fit_mae",
 ]
+
+NS_COEFF_METRICS = {
+    "recovered_coef_x0",
+    "recovered_coef_x1",
+    "recovered_coef_x2",
+    "recovered_coef_x3",
+    "recovered_bias",
+    "coef_x0_abs_error",
+    "coef_x1_abs_error",
+    "coef_x2_abs_error",
+    "coef_x3_abs_error",
+    "coef_x3_rel_error",
+    "coef_l1_error",
+    "coef_l2_error",
+    "bias_abs_error",
+    "n_extra_terms",
+    "true_x3_coeff",
+    "effective_x3_coeff",
+    "effective_x3_coeff_abs_error",
+    "effective_x3_coeff_rel_error",
+    "x3_coeff_abs_error",
+    "x3_coeff_rel_error",
+    "true_form_fit_mse",
+    "true_form_fit_mae",
+}
 
 DEFAULT_GROUP_COLS = [
     "track",
@@ -81,6 +134,9 @@ def _normalize_columns(df: pd.DataFrame, source_name: str) -> pd.DataFrame:
     if "equation_target" not in out.columns:
         out["equation_target"] = ""
 
+    if "keep_n_real_policy" not in out.columns:
+        out["keep_n_real_policy"] = "interior_uniform"
+
     if "split" not in out.columns:
         out["split"] = ""
 
@@ -104,9 +160,51 @@ def _normalize_columns(df: pd.DataFrame, source_name: str) -> pd.DataFrame:
         "r2_clipped",
         "n_expected_terms_present",
         "all_expected_terms_present",
+        "is_affine_in_true_library",
+        "exact_support_recovery",
+        "exact_equation_recovery",
+        "recovered_coef_x0",
+        "recovered_coef_x1",
+        "recovered_coef_x2",
+        "recovered_coef_x3",
+        "recovered_bias",
+        "coef_x0_abs_error",
+        "coef_x1_abs_error",
+        "coef_x2_abs_error",
+        "coef_x3_abs_error",
+        "coef_x3_rel_error",
+        "coef_l1_error",
+        "coef_l2_error",
+        "bias_abs_error",
+        "n_extra_terms",
+        "true_x3_coeff",
+        "effective_x3_coeff",
+        "effective_x3_coeff_abs_error",
+        "effective_x3_coeff_rel_error",
+        "x3_coeff_abs_error",
+        "x3_coeff_rel_error",
+        "true_form_fit_mse",
+        "true_form_fit_mae",
     }
     out = _to_numeric(out, [c for c in numeric_cols if c in out.columns])
+    # Repair heat metrics if q_mse/q_mae/q_r2 columns are corrupted or unreliable.
+    if str(out["track"].iloc[0]).strip() == "heat_conduction":
+        for c in ["qx_mse", "qy_mse", "qx_mae", "qy_mae", "qx_r2", "qy_r2", "qx_r2_clipped", "qy_r2_clipped"]:
+            if c in out.columns:
+                out[c] = pd.to_numeric(out[c], errors="coerce")
 
+        if {"qx_mse", "qy_mse"}.issubset(out.columns):
+            out["q_mse"] = 0.5 * (out["qx_mse"] + out["qy_mse"])
+
+        if {"qx_mae", "qy_mae"}.issubset(out.columns):
+            out["q_mae"] = 0.5 * (out["qx_mae"] + out["qy_mae"])
+
+        if {"qx_r2", "qy_r2"}.issubset(out.columns):
+            out["q_r2"] = 0.5 * (out["qx_r2"] + out["qy_r2"])
+
+        if {"qx_r2_clipped", "qy_r2_clipped"}.issubset(out.columns):
+            out["q_r2_clipped"] = 0.5 * (out["qx_r2_clipped"] + out["qy_r2_clipped"])
+            
     if (
         evaluate_heat_exact_recovery is not None
         and {"equation_qx_final", "equation_qy_final"}.issubset(out.columns)
@@ -275,9 +373,16 @@ def summarize_metrics(
     grouped = df.groupby(cols, dropna=False)
     out_rows: list[dict[str, object]] = []
     for metric in used_metrics:
+        metric_df = df
+        if metric in NS_COEFF_METRICS:
+            if "effective_x3_check_status" in df.columns:
+                metric_df = metric_df[metric_df["effective_x3_check_status"] == "ok"]
+            elif "x3_coeff_check_status" in df.columns:
+                metric_df = metric_df[metric_df["x3_coeff_check_status"] == "ok"]
+        grouped_metric = metric_df.groupby(cols, dropna=False)
         out_rows.extend(
             _summary_rows_for_group(
-                grouped,
+                grouped_metric,
                 group_cols=cols,
                 metric=metric,
                 n_boot=n_boot,
@@ -354,9 +459,19 @@ def paired_deltas(
             if ga.empty or gb.empty:
                 continue
 
+            status_col = None
+            if "effective_x3_check_status" in g.columns:
+                status_col = "effective_x3_check_status"
+            elif "x3_coeff_check_status" in g.columns:
+                status_col = "x3_coeff_check_status"
             join_cols = unit_cols + [m for m in metric_cols]
+            if status_col is not None:
+                join_cols.append(status_col)
             left = ga[join_cols].rename(columns={m: f"{m}_a" for m in metric_cols})
             right = gb[join_cols].rename(columns={m: f"{m}_b" for m in metric_cols})
+            if status_col is not None:
+                left = left.rename(columns={status_col: "coeff_check_status_a"})
+                right = right.rename(columns={status_col: "coeff_check_status_b"})
             paired = pd.merge(left, right, on=unit_cols, how="inner")
             if paired.empty:
                 continue
@@ -382,6 +497,16 @@ def paired_deltas(
                 b_vals = pd.to_numeric(b_vals, errors="coerce").to_numpy(dtype=np.float64)
 
                 mask = np.isfinite(a_vals) & np.isfinite(b_vals)
+                if metric in NS_COEFF_METRICS and {
+                    "coeff_check_status_a",
+                    "coeff_check_status_b",
+                }.issubset(paired.columns):
+                    status_mask = (
+                        paired["coeff_check_status_a"].to_numpy() == "ok"
+                    ) & (
+                        paired["coeff_check_status_b"].to_numpy() == "ok"
+                    )
+                    mask = mask & status_mask
                 d = a_vals[mask] - b_vals[mask]
                 if d.size == 0:
                     continue
@@ -529,6 +654,12 @@ def build_markdown_report(
     lines.append("- Paired unit: (source_seq_index, seed)")
     lines.append("- No model fitting is performed in this script; it is postprocessing only.")
     lines.append("- Bootstrap CI uses fixed RNG seed for reproducibility.")
+    lines.append("- exact_equation_recovery is the strict symbolic recovery metric.")
+    lines.append("- effective_x3_coeff_* and true_form_fit_* are relaxed numerical behavior-based recovery metrics.")
+    lines.append("- Predictive metrics (MSE/MAE/R2) measure fit quality but do not by themselves imply equation recovery.")
+    lines.append("- For NS variable-nu runs, true_x3_coeff is the per-sequence physical diffusion coefficient (nu).")
+    lines.append("- effective_x3_coeff is a behavior-based coefficient estimated from SR model predictions on evaluation points.")
+    lines.append("- true_form_fit_mse/mae quantify how well recovered behavior matches the target PDE form x0 + x1 + x2 + c*x3.")
     lines.append(f"- Group columns used: {group_cols}")
     return "\n".join(lines) + "\n"
 

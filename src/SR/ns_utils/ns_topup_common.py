@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy.ndimage import binary_dilation
@@ -27,6 +28,7 @@ class SequenceBundle:
     dt: float
     rho: float
     mu: float
+    params: dict[str, Any]
 
 
 @dataclass
@@ -345,6 +347,7 @@ def prepare_sequence_bundle(
         dt=float(params_src["dt_frame"]),
         rho=float(params_src["rho"]),
         mu=float(params_src["mu"]),
+        params=dict(params_src),
     )
 
 
