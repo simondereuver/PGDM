@@ -546,124 +546,6 @@ def paired_deltas(
     return out.sort_values(sort_cols).reset_index(drop=True)
 
 
-def _fmt_ci(mean: float, lo: float, hi: float) -> str:
-    if not np.isfinite(mean):
-        return "nan"
-    if not np.isfinite(lo) or not np.isfinite(hi):
-        return f"{mean:.6g}"
-    return f"{mean:.6g} [{lo:.6g}, {hi:.6g}]"
-
-
-def build_markdown_report(
-    *,
-    input_paths: list[Path],
-    filtered_df: pd.DataFrame,
-    summary_df: pd.DataFrame,
-    deltas_df: pd.DataFrame,
-    group_cols: list[str],
-    metrics_by_track: dict[str, list[str]],
-) -> str:
-    lines: list[str] = []
-    lines.append("# SR MAIN CSV Aggregation Report")
-    lines.append("")
-    lines.append("## Inputs")
-    for p in input_paths:
-        lines.append(f"- {p}")
-    lines.append("")
-    lines.append("## Filtered Data")
-    lines.append(f"- Rows after filtering: {len(filtered_df)}")
-    if "track" in filtered_df.columns:
-        vc = filtered_df["track"].value_counts(dropna=False)
-        for k, v in vc.items():
-            lines.append(f"- track={k}: {int(v)} rows")
-    lines.append("")
-
-    lines.append("## Aggregated Metrics")
-    for track, metrics in metrics_by_track.items():
-        s = summary_df[(summary_df.get("track") == track) & (summary_df["metric"].isin(metrics))]
-        if s.empty:
-            continue
-
-        lines.append("")
-        lines.append(f"### Track: {track}")
-        table_cols = [
-            c
-            for c in ["backend", "keep_n_real", "variant", "metric", "n", "mean", "ci95_mean_low", "ci95_mean_high"]
-            if c in s.columns
-        ]
-        show = s[table_cols].copy()
-        show["mean_ci95"] = [
-            _fmt_ci(m, lo, hi)
-            for m, lo, hi in zip(
-                show["mean"].to_numpy(),
-                show["ci95_mean_low"].to_numpy(),
-                show["ci95_mean_high"].to_numpy(),
-            )
-        ]
-        show = show.drop(columns=[c for c in ["mean", "ci95_mean_low", "ci95_mean_high"] if c in show.columns])
-
-        lines.append("")
-        lines.append("| " + " | ".join(show.columns) + " |")
-        lines.append("| " + " | ".join(["---"] * len(show.columns)) + " |")
-        for _, r in show.iterrows():
-            lines.append("| " + " | ".join(str(r[c]) for c in show.columns) + " |")
-
-    lines.append("")
-    lines.append("## Paired Deltas")
-    if deltas_df.empty:
-        lines.append("No paired deltas available.")
-    else:
-        dcols = [
-            c
-            for c in [
-                "track",
-                "backend",
-                "keep_n_real",
-                "comparison",
-                "metric",
-                "n_pairs",
-                "delta_mean",
-                "delta_ci95_mean_low",
-                "delta_ci95_mean_high",
-                "paired_test",
-                "paired_test_pvalue",
-            ]
-            if c in deltas_df.columns
-        ]
-        dshow = deltas_df[dcols].copy()
-        dshow["delta_mean_ci95"] = [
-            _fmt_ci(m, lo, hi)
-            for m, lo, hi in zip(
-                dshow["delta_mean"].to_numpy(),
-                dshow["delta_ci95_mean_low"].to_numpy(),
-                dshow["delta_ci95_mean_high"].to_numpy(),
-            )
-        ]
-        dshow = dshow.drop(
-            columns=[c for c in ["delta_mean", "delta_ci95_mean_low", "delta_ci95_mean_high"] if c in dshow.columns]
-        )
-
-        lines.append("")
-        lines.append("| " + " | ".join(dshow.columns) + " |")
-        lines.append("| " + " | ".join(["---"] * len(dshow.columns)) + " |")
-        for _, r in dshow.iterrows():
-            lines.append("| " + " | ".join(str(r[c]) for c in dshow.columns) + " |")
-
-    lines.append("")
-    lines.append("## Notes")
-    lines.append("- Paired unit: (source_seq_index, seed)")
-    lines.append("- No model fitting is performed in this script; it is postprocessing only.")
-    lines.append("- Bootstrap CI uses fixed RNG seed for reproducibility.")
-    lines.append("- exact_equation_recovery is the strict symbolic recovery metric.")
-    lines.append("- effective_x3_coeff_* and true_form_fit_* are relaxed numerical behavior-based recovery metrics.")
-    lines.append("- Predictive metrics (MSE/MAE/R2) measure fit quality but do not by themselves imply equation recovery.")
-    lines.append("- For NS variable-nu runs, true_x3_coeff is the per-sequence physical diffusion coefficient (nu).")
-    lines.append("- effective_x3_coeff is a behavior-based coefficient estimated from SR model predictions on evaluation points.")
-    lines.append("- true_form_fit_mse/mae quantify how well recovered behavior matches the target PDE form x0 + x1 + x2 + c*x3.")
-    lines.append(f"- Group columns used: {group_cols}")
-    return "\n".join(lines) + "\n"
-
-
 def maybe_make_plots(summary_df: pd.DataFrame, out_dir: Path, *, enabled: bool) -> None:
     if not enabled:
         return
@@ -812,28 +694,16 @@ def main() -> None:
     filtered_out = out_dir / "filtered_main_rows.csv"
     summary_out = out_dir / "aggregated_summary.csv"
     deltas_out = out_dir / "paired_deltas.csv"
-    md_out = out_dir / "report.md"
 
     filtered.to_csv(filtered_out, index=False)
     summary_df.to_csv(summary_out, index=False)
     deltas_df.to_csv(deltas_out, index=False)
-
-    report_text = build_markdown_report(
-        input_paths=in_paths,
-        filtered_df=filtered,
-        summary_df=summary_df,
-        deltas_df=deltas_df,
-        group_cols=group_cols,
-        metrics_by_track=metrics_by_track,
-    )
-    md_out.write_text(report_text, encoding="utf-8")
 
     maybe_make_plots(summary_df, out_dir, enabled=bool(args.make_plots))
 
     print(f"[done] wrote filtered rows: {filtered_out}")
     print(f"[done] wrote aggregated summary: {summary_out}")
     print(f"[done] wrote paired deltas: {deltas_out}")
-    print(f"[done] wrote markdown report: {md_out}")
 
 
 if __name__ == "__main__":
