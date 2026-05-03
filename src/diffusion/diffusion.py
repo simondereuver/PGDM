@@ -78,6 +78,8 @@ def generate_train_sample(batch, schedule: Schedule):
 # Model methods
 def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
+                  x0_aux_weight: float = 0.0,
+                  channel_weights: Optional[torch.Tensor] = None,
                   debug_shapes: bool = False,
                   ):
     """
@@ -91,6 +93,13 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
     loss_cfg = loss_cfg or LossConfig()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
+
+    ch_w: Optional[torch.Tensor] = None
+    if channel_weights is not None:
+        if channel_weights.ndim != 1:
+            raise ValueError(f"channel_weights must be 1D, got shape={tuple(channel_weights.shape)}")
+        ch_w = channel_weights.detach().clone().to(device=accelerator.device, dtype=torch.float32)
+        ch_w = ch_w / ch_w.mean().clamp_min(1e-12)
 
     global_step = 0
     printed_debug_shapes = False
@@ -123,20 +132,44 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                     )
                     printed_debug_shapes = True
 
-                # per-sample noise loss
-                mse_eps = (eps_hat - eps).pow(2).flatten(1).mean(dim=1)  # (B,)
-
+                                # per-sample noise loss
+                eps_err2 = (eps_hat - eps).pow(2)
+                if ch_w is not None:
+                    if eps_err2.shape[1] != ch_w.numel():
+                        raise ValueError(
+                            f"channel_weights length {ch_w.numel()} != model channels {eps_err2.shape[1]}"
+                        )
+                    eps_err2 = eps_err2 * ch_w.to(dtype=eps_err2.dtype).view(
+                        1,
+                        -1,
+                        *([1] * (eps_err2.ndim - 2)),
+                    )
+                mse_eps = eps_err2.flatten(1).mean(dim=1)  # (B,)
                 data_loss = mse_eps.mean()
 
+                # x0 auxiliary loss (OLD BEHAVIOR)
                 x0_hat = xt - sigma_b * eps_hat
+                x0_err2 = (x0_hat - x0).pow(2)
+                if ch_w is not None:
+                    x0_err2 = x0_err2 * ch_w.to(dtype=x0_err2.dtype).view(
+                        1,
+                        -1,
+                        *([1] * (x0_err2.ndim - 2)),
+                    )
+                mse_x0 = x0_err2.flatten(1).mean(dim=1)  # (B,)
+                x0_aux = mse_x0.mean()
 
                 # physics (if enabled)
                 if physics_loss_fn is not None and loss_cfg.w_physics > 0:
-                    phys_loss = physics_loss_fn(x0_hat, cond)
+                    phys_loss = physics_loss_fn(x0_hat, cond, aux={"sigma": sigma_vec, "global_step": global_step})
                 else:
                     phys_loss = x0.new_zeros(())
 
-                loss = loss_cfg.w_data * data_loss + loss_cfg.w_physics * phys_loss
+                loss = (
+                    loss_cfg.w_data * data_loss
+                    + x0_aux_weight * x0_aux
+                    + loss_cfg.w_physics * phys_loss
+                )
             
                 accelerator.backward(loss)
                 optimizer.step()
@@ -156,6 +189,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
                 cond=cond,
                 batch=batch,
                 global_step=global_step,
+                x0_aux=x0_aux,
             )
 
 @torch.no_grad()

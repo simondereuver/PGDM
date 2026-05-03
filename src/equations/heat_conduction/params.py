@@ -4,6 +4,7 @@ import numpy as np
 from src.equations.heat_conduction.solver import (
     generate_heat_conduction_data,
     make_gaussian_blob,
+    reconstruct_from_flux_faces
 )
 from src.equations.heat_conduction.solver import make_uniform_disk_blob
 
@@ -193,10 +194,11 @@ def generate_new_heat_data(
         params_list.append(params)
 
     if return_flux:
-        data, flux = generate_heat_conduction_data(
+        data, _, flux = generate_heat_conduction_data(
             params_list,
             time_steps=time_steps,
             return_flux=True,
+            return_flux_faces=True,
             save_every=save_every,
         )
         if return_params:
@@ -285,7 +287,9 @@ def animate_heat_data(
     plt.show()
 
 if __name__ == "__main__":
-    data, flux, params_list = generate_new_heat_data(
+    # Generate one sample and return the saved FACE fluxes
+    ##IF PERFECT RECONSTRUCTION IS REQUIRED, USE SAVE_EVERY = 1
+    data, flux_faces, params_list = generate_new_heat_data(
         128, 128,
         max_samples=1,
         time_steps=32,
@@ -294,9 +298,50 @@ if __name__ == "__main__":
         return_params=True,
     )
 
-    animate_heat_data(
-        data=data,
-        flux=flux,
-        params=params_list[0],
-        channel=0,   # temperature
+    # Shapes
+    B, T, _, Ny, Nx = flux_faces.shape
+
+    # Use zero initial temperature as requested
+    T0 = np.ones((B, Ny, Nx), dtype=np.float32) * 46.75362
+
+    # Global saved-step dt and dx
+    dt_saved = float(params_list[0]["dt_saved"])
+    dx = float(params_list[0]["dx"])
+
+    # Rebuild the saved source term: source[b, t, y, x]
+    source = np.zeros((B, T, Ny, Nx), dtype=np.float32)
+    for b, params in enumerate(params_list):
+        a_out = params["_a_out"].astype(np.float32)          # (T,)
+        blob = params["_source_blob"].astype(np.float32)     # (Ny, Nx)
+        source_power = float(params["source_power"])
+
+        # source at saved resolution
+        source[b] = (source_power * a_out[:, None, None]) * blob[None, :, :]
+
+    # Reconstruct temperature from face fluxes
+    recon = reconstruct_from_flux_faces(
+        flux_faces=flux_faces,
+        T0=T0,
+        dt=dt_saved,
+        dx=dx,
+        source=source,
+        bc="neumann",
     )
+
+    print("data shape :", data.shape)        # (B, T, 3, Ny, Nx)
+    print("flux shape :", flux_faces.shape)  # (B, T, 4, Ny, Nx)
+    print("recon shape:", recon.shape)       # (B, T, 3, Ny, Nx)
+
+    # Compare reconstructed temperature to generated temperature channel
+    temp_true = data[:, :, 0]
+    temp_recon = recon[:, :, 0]
+    print(temp_true)
+    print(temp_recon)
+    mae = np.mean(np.abs(temp_true - temp_recon))
+    rmse = np.sqrt(np.mean((temp_true - temp_recon) ** 2))
+
+    print(f"Temperature MAE : {mae:.6f}")
+    print(f"Temperature RMSE: {rmse:.6f}")
+
+    ## Optional: animate reconstruction
+    #animate_heat_data(recon, params_list[0], batch_index=0, channel=0)

@@ -1,4 +1,4 @@
-# src/train_latent_diffusion_hc.py
+# src/train_ldm_hc.py
 import os
 import numpy as np
 import torch
@@ -12,6 +12,7 @@ from src.data.latent_scaling import estimate_latent_norm_stats
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
+from src.diffusion.conditioning import HCCondAdapter
 from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.diffusion import training_loop, ScheduleLogLinear
 from src.diffusion.embeddings import SigmaEmbedderSinCos
@@ -176,7 +177,7 @@ def main():
     # Load VAE + scaler meta (MUST match VAE training)
     vae_ckpt = "checkpoints/vae/20260227-141008/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
-    ckpt = torch.load(vae_ckpt, map_location="cpu")
+    ckpt = torch.load(vae_ckpt, map_location="cpu", weights_only=False)
 
     scaler, scaler_meta = load_scaler_from_vae_ckpt(ckpt)
 
@@ -301,6 +302,7 @@ def main():
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=8,
+        cond_adapter_cls=HCCondAdapter,
     ).to(device)
 
     model = EDMPrecond(
@@ -308,6 +310,7 @@ def main():
         input_dims=(64, T, H_lat, W_lat),
     ).to(device)
 
+    X0_AUX_WEIGHT = 0.5
     SIGMA_MIN = 0.02
     SIGMA_MAX = 10.0
     schedule = ScheduleLogLinear(N=1000, sigma_min=SIGMA_MIN, sigma_max=SIGMA_MAX)
@@ -360,6 +363,7 @@ def main():
             f"batch_size={batch_size}, num_workers={num_workers}, "
             f"flux_scale={flux_scale:.6e}, transform_mode={flux_transform_mode}, eps={flux_scaler_eps:.1e}, "
             f"physics_loss={physics_name}, w_data={loss_cfg.w_data}, w_physics={loss_cfg.w_physics}, "
+            f"x0_aux_weight={X0_AUX_WEIGHT}, "
             f"epochs={epochs}, "
             f"latent_norm={'per_channel' if USE_PER_CHANNEL_NORM else 'global'} "
             f"(batches={batches_used})"
@@ -383,6 +387,7 @@ def main():
         accelerator=accelerator,
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
+        x0_aux_weight=X0_AUX_WEIGHT,
     )
 
     try:
@@ -390,7 +395,7 @@ def main():
             writer.add_scalar("train/loss_total", float(st.loss.detach().cpu()), st.global_step)
             writer.add_scalar("train/loss_data", float(st.data_loss.detach().cpu()), st.global_step)
             writer.add_scalar("train/loss_physics", float(st.phys_loss.detach().cpu()), st.global_step)
-
+            writer.add_scalar("train/loss_x0_aux", float(st.x0_aux.detach().cpu()), st.global_step)
             writer.add_scalar("latent/z_std_n", LATENT_STATS.get("z_std_n", 0.0), st.global_step)
 
             #Conditioning sensitivity probe, check if conditioning is affecting output
