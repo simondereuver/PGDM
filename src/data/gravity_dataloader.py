@@ -151,15 +151,15 @@ class GravityVAEDataset(Dataset):
 class GravityLDMDataset(Dataset):
     """
     Returns:
-      x0_phi_scaled: (C, T, H, W)
+      x0_phi_scaled: (1, T, H, W)
       cond: dict
-      rho_gt: (1, T, H, W)
+      positions_gt: (T, 2, 2)
     """
 
     def __init__(
         self,
         raw_phi: np.ndarray,
-        raw_rho: np.ndarray,
+        raw_positions: np.ndarray,
         params_list: list,
         scaler: PotentialScaler,
         T: int,
@@ -167,10 +167,10 @@ class GravityLDMDataset(Dataset):
         W: int,
     ):
         assert raw_phi.ndim == 5, raw_phi.shape
-        assert raw_rho.ndim == 5, raw_rho.shape
-        assert raw_phi.shape[0] == raw_rho.shape[0] == len(params_list)
+        assert raw_positions.ndim == 4, raw_positions.shape  # (B,T,2,2)
+        assert raw_phi.shape[0] == raw_positions.shape[0] == len(params_list)
         self.raw_phi = raw_phi
-        self.raw_rho = raw_rho
+        self.raw_positions = raw_positions
         self.params_list = params_list
         self.scaler = scaler
         self.T, self.H, self.W = int(T), int(H), int(W)
@@ -180,17 +180,17 @@ class GravityLDMDataset(Dataset):
 
     def __getitem__(self, idx):
         phi = np.array(self.raw_phi[idx, :, 0:1], dtype=np.float32, copy=True)  # (T,1,H,W)
-        rho = np.array(self.raw_rho[idx], dtype=np.float32, copy=True)          # (T,1,H,W)
-    
+        positions = np.array(self.raw_positions[idx], dtype=np.float32, copy=True)  # (T,2,2)
+
         phi_scaled = self.scaler.forward_np(phi)
         phi_scaled = np.ascontiguousarray(phi_scaled, dtype=np.float32)
-        rho = np.ascontiguousarray(rho, dtype=np.float32)
-    
-        x0 = torch.from_numpy(phi_scaled).permute(1, 0, 2, 3).float()   # (1,T,H,W)
-        rho_gt = torch.from_numpy(rho).permute(1, 0, 2, 3).float()      # (1,T,H,W)
-    
+        positions = np.ascontiguousarray(positions, dtype=np.float32)
+
+        x0 = torch.from_numpy(phi_scaled).permute(1, 0, 2, 3).float()  # (1,T,H,W)
+        positions_gt = torch.from_numpy(positions).float()              # (T,2,2)
+
         cond = build_gravity_cond_from_params(self.params_list[idx], self.T, self.H, self.W)
-        return x0, cond, rho_gt
+        return x0, cond, positions_gt
 
 def load_or_generate_gravity_potential(
     H: int,
@@ -198,28 +198,28 @@ def load_or_generate_gravity_potential(
     T: int,
     B: int,
     data_root: str = "data/gravity",
-    include_rho: bool = True,
+    include_positions: bool = True,
     seed: int = 0,
     generation_chunk_size: int = 32,
     **gen_kwargs,
 ):
     data_dir = os.path.join(data_root, f"gravity_cache_{H}x{W}_T{T}_B{B}")
     phi_path = os.path.join(data_dir, "raw_phi.npy")
-    rho_path = os.path.join(data_dir, "raw_rho.npy")
+    pos_path = os.path.join(data_dir, "raw_positions.npy")
     params_path = os.path.join(data_dir, "params_list.pkl")
 
     have_phi = os.path.exists(phi_path)
-    have_rho = os.path.exists(rho_path)
+    have_pos = os.path.exists(pos_path)
     have_params = os.path.exists(params_path)
 
-    if have_phi and have_params and (have_rho or not include_rho):
+    if have_phi and have_params and (have_pos or not include_positions):
         print("Loading cached gravity data (memmap)...")
         raw_phi = np.load(phi_path, mmap_mode="r")
         with open(params_path, "rb") as f:
             params_list = pickle.load(f)
-        if include_rho:
-            raw_rho = np.load(rho_path, mmap_mode="r")
-            return raw_phi, raw_rho, params_list
+        if include_positions:
+            raw_positions = np.load(pos_path, mmap_mode="r")
+            return raw_phi, raw_positions, params_list
         return raw_phi, params_list
 
     print("Generating gravity data (chunked to avoid OOM)...")
@@ -232,13 +232,14 @@ def load_or_generate_gravity_potential(
         dtype=np.float32,
         shape=(B, T, 3, H, W),
     )
-    rho_mm = None
-    if include_rho:
-        rho_mm = np.lib.format.open_memmap(
-            rho_path,
+
+    pos_mm = None
+    if include_positions:
+        pos_mm = np.lib.format.open_memmap(
+            pos_path,
             mode="w+",
             dtype=np.float32,
-            shape=(B, T, 1, H, W),
+            shape=(B, T, 2, 2),
         )
 
     params_list: list[dict] = []
@@ -249,44 +250,45 @@ def load_or_generate_gravity_potential(
 
         dx_value = float(gen_kwargs.get("dx", 1.0))
         call_kwargs = {k: v for k, v in gen_kwargs.items() if k != "dx"}
-        data_chunk, rho_chunk, params_chunk = generate_new_gravity_data(
+
+        data_chunk, pos_chunk, params_chunk = generate_new_gravity_data(
             Nx=W,
             Ny=H,
             dx=dx_value,
             max_samples=b_chunk,
             time_steps=T,
             return_params=True,
-            return_rho=True,
+            return_positions=True,
             seed=seed + start,
             **call_kwargs,
         )
 
         phi_mm[start:end] = data_chunk.astype(np.float32, copy=False)
-        if include_rho and rho_mm is not None:
-            rho_mm[start:end] = rho_chunk.astype(np.float32, copy=False)
-        params_list.extend(params_chunk)
+        if include_positions and pos_mm is not None:
+            pos_mm[start:end] = pos_chunk.astype(np.float32, copy=False)
 
-        del data_chunk, rho_chunk, params_chunk
+        params_list.extend(params_chunk)
+        del data_chunk, pos_chunk, params_chunk
 
     phi_mm.flush()
-    if rho_mm is not None:
-        rho_mm.flush()
+    if pos_mm is not None:
+        pos_mm.flush()
 
     with open(params_path, "wb") as f:
         pickle.dump(params_list, f)
 
     raw_phi = np.load(phi_path, mmap_mode="r")
-    if include_rho:
-        raw_rho = np.load(rho_path, mmap_mode="r")
-        return raw_phi, raw_rho, params_list
+    if include_positions:
+        raw_positions = np.load(pos_path, mmap_mode="r")
+        return raw_phi, raw_positions, params_list
     return raw_phi, params_list
 
 
 def collate_fn_gravity(batch):
-    x0s, conds, rhos = zip(*batch)
+    x0s, conds, positions = zip(*batch)
 
-    x0_b = torch.stack(x0s, dim=0)  # (B,C,T,H,W)
-    rho_b = torch.stack(rhos, dim=0)  # (B,1,T,H,W)
+    x0_b = torch.stack(x0s, dim=0)           # (B,1,T,H,W)
+    pos_b = torch.stack(positions, dim=0)    # (B,T,2,2)
 
     maps_b = torch.stack([c["maps"] for c in conds], dim=0)
     vec_b = torch.stack([c["vec"] for c in conds], dim=0)
@@ -309,7 +311,7 @@ def collate_fn_gravity(batch):
         "init_pos": init_pos_b,
         "init_vel": init_vel_b,
     }
-    return x0_b, cond_b, rho_b
+    return x0_b, cond_b, pos_b
 
 
 def gravity_ldm_dataloader(

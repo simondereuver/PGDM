@@ -14,18 +14,16 @@ def make_gaussian_mass_blob(
     sigma_pix: float,
 ) -> np.ndarray:
     """
-    Smooth mass blob in (Ny, Nx) layout.
-
-    The blob is sum-normalized to 1, so multiplying by a mass and dividing by dx^2
-    yields a mass-density field whose discrete integral approximates that mass.
+    Smooth mass blob in (Ny, Nx) layout, sum-normalized to 1.
+    Used only for conditioning maps / visualization, not for the target phi.
     """
     x = np.arange(Nx, dtype=np.float32)[None, :]
     y = np.arange(Ny, dtype=np.float32)[:, None]
     sig2 = float(sigma_pix) ** 2
     blob = np.exp(-(((x - float(cx)) ** 2) + ((y - float(cy)) ** 2)) / (2.0 * sig2)).astype(np.float32)
-    blob_sum = float(blob.sum())
-    if blob_sum > 0.0:
-        blob /= blob_sum
+    s = float(blob.sum())
+    if s > 0.0:
+        blob /= s
     return blob
 
 
@@ -38,14 +36,7 @@ def deposit_mass_density(
     sigma_pix: float,
 ) -> np.ndarray:
     """
-    Deposit moving point masses as smooth Gaussian density on the grid.
-
-    Returns:
-      rho: (Ny, Nx) mass density
-
-    Notes:
-      - positions are in grid/world coordinates where one pixel corresponds to dx.
-      - discrete mass conservation: sum(rho) * dx^2 ~= total mass
+    Smooth density field for conditioning only.
     """
     rho = np.zeros((Ny, Nx), dtype=np.float32)
     inv_cell_area = 1.0 / float(dx * dx)
@@ -63,50 +54,49 @@ def deposit_mass_density(
     return rho.astype(np.float32)
 
 
-def solve_poisson_periodic_fft(rho: np.ndarray, dx: float, G: float = 1.0) -> np.ndarray:
+def evaluate_newtonian_potential_grid(
+    positions_xy: np.ndarray,
+    masses: np.ndarray,
+    *,
+    Nx: int,
+    Ny: int,
+    dx: float,
+    G: float = 1.0,
+    potential_softening: float = 0.0,
+) -> np.ndarray:
     """
-    Solve the *discrete periodic* Poisson problem
+    Direct Newtonian potential on the grid:
 
-        laplacian(phi) = 4 * pi * G * (rho - mean(rho))
+        phi(x,y) = - sum_i G m_i / sqrt((x-x_i)^2 + (y-y_i)^2 + eps^2)
 
-    in Fourier space using the exact eigenvalues of the standard 5-point stencil.
-
-    Important:
-      - periodic BCs make the zero-frequency mode singular, so we subtract mean(rho)
-        and set mean(phi)=0.
-      - this makes the dataset exactly compatible with a local Poisson residual loss.
+    This is the field SR should be trained to discover.
     """
-    Ny, Nx = rho.shape
-    rhs = (4.0 * math.pi * float(G)) * (rho - rho.mean())
+    x = np.arange(Nx, dtype=np.float32)[None, :] * float(dx)
+    y = np.arange(Ny, dtype=np.float32)[:, None] * float(dx)
 
-    rhs_hat = np.fft.rfftn(rhs)
+    phi = np.zeros((Ny, Nx), dtype=np.float32)
+    eps2 = float(potential_softening) ** 2
 
-    ky = np.arange(Ny, dtype=np.float64)
-    kx = np.arange(Nx // 2 + 1, dtype=np.float64)
+    for i in range(len(masses)):
+        rx = x - float(positions_xy[i, 0])
+        ry = y - float(positions_xy[i, 1])
+        r = np.sqrt(rx * rx + ry * ry + eps2).astype(np.float32)
+        r = np.maximum(r, 1e-6)  # purely numerical guard
+        phi -= float(G) * float(masses[i]) / r
 
-    lam_y = (2.0 * np.cos(2.0 * math.pi * ky / float(Ny)) - 2.0) / (float(dx) ** 2)
-    lam_x = (2.0 * np.cos(2.0 * math.pi * kx / float(Nx)) - 2.0) / (float(dx) ** 2)
-    lam = lam_y[:, None] + lam_x[None, :]
-
-    phi_hat = np.zeros_like(rhs_hat, dtype=np.complex128)
-    mask = np.abs(lam) > 1e-15
-    phi_hat[mask] = rhs_hat[mask] / lam[mask]
-    phi_hat[0, 0] = 0.0
-
-    phi = np.fft.irfftn(phi_hat, s=(Ny, Nx)).astype(np.float32)
-    return phi
+    return phi.astype(np.float32)
 
 
-def compute_softened_pairwise_acceleration(
+def compute_pairwise_acceleration(
     positions_xy: np.ndarray,
     masses: np.ndarray,
     G: float = 1.0,
-    softening: float = 1.0,
+    softening: float = 0.0,
 ) -> np.ndarray:
     """
-    Softened Newtonian pairwise acceleration for 2 bodies in 2D.
+    Two-body acceleration law.
 
-    a_i = sum_{j != i} G m_j (r_j - r_i) / (|r_j-r_i|^2 + eps^2)^(3/2)
+    Set softening=0.0 to target the bare Newton law.
     """
     N = positions_xy.shape[0]
     acc = np.zeros_like(positions_xy, dtype=np.float64)
@@ -118,7 +108,7 @@ def compute_softened_pairwise_acceleration(
                 continue
             r_vec = positions_xy[j] - positions_xy[i]
             r2 = float(np.dot(r_vec, r_vec)) + eps2
-            inv_r3 = 1.0 / (r2 * math.sqrt(r2))
+            inv_r3 = 1.0 / max(r2 * math.sqrt(r2), 1e-18)
             acc[i] += float(G) * float(masses[j]) * r_vec * inv_r3
 
     return acc
@@ -130,17 +120,11 @@ def velocity_verlet_step(
     masses: np.ndarray,
     dt: float,
     G: float = 1.0,
-    softening: float = 1.0,
+    softening: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    One velocity-Verlet step.
-
-    Returns:
-      pos_new, vel_new, acc_new
-    """
-    acc = compute_softened_pairwise_acceleration(positions_xy, masses, G=G, softening=softening)
+    acc = compute_pairwise_acceleration(positions_xy, masses, G=G, softening=softening)
     pos_new = positions_xy + velocities_xy * float(dt) + 0.5 * acc * (float(dt) ** 2)
-    acc_new = compute_softened_pairwise_acceleration(pos_new, masses, G=G, softening=softening)
+    acc_new = compute_pairwise_acceleration(pos_new, masses, G=G, softening=softening)
     vel_new = velocities_xy + 0.5 * (acc + acc_new) * float(dt)
     return pos_new, vel_new, acc_new
 
@@ -157,26 +141,24 @@ def simulate_two_body_gravity_sequence(
     time_steps: int,
     save_every: int = 1,
     G: float = 1.0,
-    softening: float = 1.0,
+    softening: float = 0.0,
     sigma_pix: float = 1.5,
+    potential_softening: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Simulate 2-body motion and produce density + potential fields.
-
-    The trajectories use softened Newtonian dynamics in the plane.
-    The scalar field phi is then obtained by solving the discrete periodic Poisson
-    equation on the grid for each saved frame.
+    Simulate 2-body motion and produce the DIRECT Newtonian potential field.
 
     Returns:
-      positions_saved: (T, 2, 2)
-      velocities_saved: (T, 2, 2)
-      rho_saved: (T, Ny, Nx)
-      phi_saved: (T, Ny, Nx)
+      positions_saved:      (T, 2, 2)
+      velocities_saved:     (T, 2, 2)
+      accelerations_saved:  (T, 2, 2)
+      phi_saved:            (T, Ny, Nx)
     """
     internal_steps = int(time_steps) * int(save_every)
+
     positions_saved = np.zeros((time_steps, 2, 2), dtype=np.float32)
     velocities_saved = np.zeros((time_steps, 2, 2), dtype=np.float32)
-    rho_saved = np.zeros((time_steps, Ny, Nx), dtype=np.float32)
+    accelerations_saved = np.zeros((time_steps, 2, 2), dtype=np.float32)
     phi_saved = np.zeros((time_steps, Ny, Nx), dtype=np.float32)
 
     pos = np.asarray(pos_init_xy, dtype=np.float64).copy()
@@ -184,7 +166,7 @@ def simulate_two_body_gravity_sequence(
 
     out_t = 0
     for m in range(internal_steps):
-        pos, vel, _ = velocity_verlet_step(
+        pos, vel, acc = velocity_verlet_step(
             positions_xy=pos,
             velocities_xy=vel,
             masses=np.asarray(masses, dtype=np.float64),
@@ -194,26 +176,26 @@ def simulate_two_body_gravity_sequence(
         )
 
         if (m % int(save_every)) == (int(save_every) - 1):
-            rho = deposit_mass_density(
+            phi = evaluate_newtonian_potential_grid(
                 positions_xy=pos,
                 masses=np.asarray(masses, dtype=np.float64),
-                Nx=Nx,
-                Ny=Ny,
+                Nx=int(Nx),
+                Ny=int(Ny),
                 dx=float(dx),
-                sigma_pix=float(sigma_pix),
+                G=float(G),
+                potential_softening=float(potential_softening),
             )
-            phi = solve_poisson_periodic_fft(rho=rho, dx=float(dx), G=float(G))
 
             positions_saved[out_t] = pos.astype(np.float32)
             velocities_saved[out_t] = vel.astype(np.float32)
-            rho_saved[out_t] = rho
+            accelerations_saved[out_t] = acc.astype(np.float32)
             phi_saved[out_t] = phi
             out_t += 1
 
     if out_t != int(time_steps):
         raise RuntimeError(f"Saved {out_t} frames but expected {time_steps}")
 
-    return positions_saved, velocities_saved, rho_saved, phi_saved
+    return positions_saved, velocities_saved, accelerations_saved, phi_saved
 
 
 def reconstruct_density_from_positions(
@@ -225,12 +207,6 @@ def reconstruct_density_from_positions(
     dx: float,
     sigma_pix: float,
 ) -> np.ndarray:
-    """
-    Helper used at inference time: rebuild rho(t,y,x) from positions and masses.
-
-    Returns:
-      rho_saved: (T, Ny, Nx)
-    """
     T = positions_saved_xy.shape[0]
     rho = np.zeros((T, Ny, Nx), dtype=np.float32)
     for t in range(T):

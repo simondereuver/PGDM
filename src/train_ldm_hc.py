@@ -144,10 +144,10 @@ def main():
     COND_PROBE_BATCH_CAP = 32
 
     epochs = 150
-    save_every=1
+    save_every=128
     raw_flux, raw_T, params_list = load_or_generate_heat_flux(
         H=H, W=W, T=T, B=B,
-        include_T=True,  # physics-off mode
+        include_T=True,
         save_every=1,
         seed=0,
     )
@@ -175,7 +175,7 @@ def main():
     print(f"[Split] path={split_path}")
 
     # Load VAE + scaler meta (MUST match VAE training)
-    vae_ckpt = "checkpoints/vae/20260310-213712/vae_last.pt"
+    vae_ckpt = "checkpoints/vae/20260409-102728/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu")
 

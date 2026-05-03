@@ -361,46 +361,46 @@ def main():
         #    dx=1.0,
         #    crop=2,
         #)
-        for i in reversed(range(30)):
-
-            gt_lin = np.linspace(0,31,31,dtype=np.int64)
-            print(gt_lin)
-            flux_gt = flux_gt[gt_lin]
-            flux_gt = flux_gt[:,:,32:96,32:96]
-            k = k[32:96,32:96]
-            source = source[32:96,32:96]
-            print(k.shape)
-            run_heat(
-                None,
-                flux_data=flux_gt,
-                k=k,
-                source=source,
-                dt=z["dt_saved"],
-                dx=1.0,
-                crop=0,
-            )
-            run_heat(
-                None,
-                flux_data=flux_gt,
-                extra_flux_data=flux_pred,
-                k=k,
-                source=source,
-                dt=z["dt_saved"],
-                dx=1.0,
-                crop=0,
-                eval_on_gt=False,
-            )
-            run_heat(
-                None,
-                flux_data=flux_gt,
-                extra_flux_data=flux_pred_c,
-                k=k,
-                source=source,
-                dt=z["dt_saved"],
-                dx=1.0,
-                crop=0,
-                eval_on_gt=False,
-            )
+        #for i in reversed(range(30)):
+#
+        #    gt_lin = np.linspace(0,31,31,dtype=np.int64)
+        #    print(gt_lin)
+        #    flux_gt = flux_gt[gt_lin]
+        #    flux_gt = flux_gt[:,:,32:96,32:96]
+        #    k = k[32:96,32:96]
+        #    source = source[32:96,32:96]
+        #    print(k.shape)
+        #    run_heat(
+        #        None,
+        #        flux_data=flux_gt,
+        #        k=k,
+        #        source=source,
+        #        dt=z["dt_saved"],
+        #        dx=1.0,
+        #        crop=0,
+        #    )
+        #    run_heat(
+        #        None,
+        #        flux_data=flux_gt,
+        #        extra_flux_data=flux_pred,
+        #        k=k,
+        #        source=source,
+        #        dt=z["dt_saved"],
+        #        dx=1.0,
+        #        crop=0,
+        #        eval_on_gt=False,
+        #    )
+        #    run_heat(
+        #        None,
+        #        flux_data=flux_gt,
+        #        extra_flux_data=flux_pred_c,
+        #        k=k,
+        #        source=source,
+        #        dt=z["dt_saved"],
+        #        dx=1.0,
+        #        crop=0,
+        #        eval_on_gt=False,
+        #    )
         #flux_gt[:, :, h1:h2, w1:w2] = flux_pred[:, :, h1:h2, w1:w2]
         #run_heat(None, flux_gt, k, source, z["dt_saved"])
 
@@ -447,7 +447,7 @@ def main():
             if args.mode == "side_by_side":
                 animate_flux_side_by_side(
                     flux_gt,
-                    flux_pred,
+                    flux_pred_c,
                     dt_saved=dt_saved,
                     title_left="GT flux",
                     title_right="Pred flux",
