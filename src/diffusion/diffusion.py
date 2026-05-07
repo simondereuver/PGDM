@@ -98,15 +98,8 @@ def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
 # Model methods
 def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
-<<<<<<< HEAD
-                  channel_norm=None,
-                  latent_mean_c=None,
-                  latent_std_c=None,
-                  x0_aux_weight: float = 0.0,
-=======
                   x0_aux_weight: float = 0.0,
                   channel_weights: Optional[torch.Tensor] = None,
->>>>>>> origin
                   debug_shapes: bool = False,
                   ):
     """
@@ -120,7 +113,6 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
     loss_cfg = loss_cfg or LossConfig()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
-    norm_lat, unnorm_lat, norm_mode = make_latent_norm_fns(channel_norm,latent_mean_c, latent_std_c, accelerator.device)
 
     ch_w: Optional[torch.Tensor] = None
     if channel_weights is not None:
@@ -160,10 +152,6 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
                     )
                     printed_debug_shapes = True
 
-<<<<<<< HEAD
-                # per-sample noise loss
-                mse_eps = (eps_hat - eps).pow(2).flatten(1).mean(dim=1)  # (B,)
-=======
                                 # per-sample noise loss
                 eps_err2 = (eps_hat - eps).pow(2)
                 if ch_w is not None:
@@ -177,22 +165,10 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
                         *([1] * (eps_err2.ndim - 2)),
                     )
                 mse_eps = eps_err2.flatten(1).mean(dim=1)  # (B,)
->>>>>>> origin
                 data_loss = mse_eps.mean()
 
                 # x0 auxiliary loss (OLD BEHAVIOR)
                 x0_hat = xt - sigma_b * eps_hat
-<<<<<<< HEAD
-                mse_x0 = (x0_hat - x0).pow(2).flatten(1).mean(dim=1)  # (B,)
-                x0_aux = mse_x0.mean()
-                
-                loss_cfg.w_physics = epoch/(epochs-100)
-                if physics_loss_fn is not None and loss_cfg.w_physics > 0:
-                    vae.eval()
-                    x0_hat_lat = unnorm_lat(x0_hat)
-                    decoded_x0_hat = vae.decoder(x0_hat_lat)   # keep graph
-                    phys_loss = physics_loss_fn(decoded_x0_hat, cond, raw_T)
-=======
                 x0_err2 = (x0_hat - x0).pow(2)
                 if ch_w is not None:
                     x0_err2 = x0_err2 * ch_w.to(dtype=x0_err2.dtype).view(
@@ -206,7 +182,6 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
                 # physics (if enabled)
                 if physics_loss_fn is not None and loss_cfg.w_physics > 0:
                     phys_loss = physics_loss_fn(x0_hat, cond, aux={"sigma": sigma_vec, "global_step": global_step})
->>>>>>> origin
                 else:
                     phys_loss = x0.new_zeros(())
 

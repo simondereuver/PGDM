@@ -1,0 +1,601 @@
+seq_index,seed,split,variant,component,selection_mode,selection_value,selected_points,budget_mode,budget_target_points,common_budget,equation_str,mse
+1099,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.008611380782289672
+1099,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, dTdy)",0.009350616644382187
+1099,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.5194750983686987e-08
+1099,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.7680130541156506e-07
+1099,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.008611380782289672
+1099,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, dTdx)",0.009364767602206744
+1099,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.5194750983686987e-08
+1099,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",2.7680130541156506e-07
+1099,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.008611380782289672
+1099,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, dTdy)",0.009350616644382187
+1099,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.5194750983686987e-08
+1099,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.7680130541156506e-07
+1099,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.008611380782289672
+1099,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, dTdy)",0.009350616644382187
+1099,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.5194750983686987e-08
+1099,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, _safe_neg(k))",2.7680130541156506e-07
+1099,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.008611380782289672
+1099,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, dTdy)",0.009350616644382187
+1099,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.5194750983686987e-08
+1099,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.7680130541156506e-07
+3587,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(dTdx, dTdx), dTdx), mul(k, dTdx)), k)",0.05532668235579699
+3587,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.029561580594565522
+3587,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",9.0033994800339e-06
+3587,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.6957207817454009e-06
+3587,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdx), _safe_neg(dTdx))",0.06222191241630233
+3587,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.029561580594565522
+3587,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",9.0033994800339e-06
+3587,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.6957207817454009e-06
+3587,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(dTdx), dTdx)",0.06222191241630233
+3587,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(dTdx, dTdx), _safe_neg(k))",0.029600027522025084
+3587,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",9.0033994800339e-06
+3587,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.6957207817454009e-06
+3587,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(_safe_div(_safe_neg(k), mul(k, k))), add(dTdx, dTdx))",0.056900188182502295
+3587,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(dTdx), mul(dTdx, k))",0.02960002752777966
+3587,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",9.0033994800339e-06
+3587,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.6957207817454009e-06
+3587,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdx, dTdx))",0.06222191241630233
+3587,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.029561580594565522
+3587,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",9.0033994800339e-06
+3587,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.6957207817454009e-06
+52,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.020636979465173722
+52,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdy, dTdy), add(dTdy, dTdy))",0.03906185695200037
+52,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",5.640049171758675e-06
+52,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.3208566941126145e-06
+52,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.020636979465173722
+52,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdy, add(dTdy, dTdy)), dTdy)",0.03915238466864519
+52,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",5.640049171758675e-06
+52,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.3208566941126145e-06
+52,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.020636979465173722
+52,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(k), mul(k, k)))",0.032737995634714606
+52,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",5.640049171758675e-06
+52,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.3208566941126145e-06
+52,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.020636979465173722
+52,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(dTdy), mul(dTdy, k)))",0.031632727706598446
+52,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",5.640049171758675e-06
+52,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.3208566941126145e-06
+52,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.020636979465173722
+52,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.03554176234889951
+52,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",5.640049171758675e-06
+52,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.3208566941126145e-06
+1552,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdx, dTdx))",0.008354928639573699
+1552,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(add(dTdy, dTdy), dTdy))",0.007350858159064242
+1552,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",3.231091611946054e-07
+1552,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.1658537891200972e-08
+1552,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(dTdx), dTdx)",0.008354928639573699
+1552,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, dTdy))",0.007869706590495532
+1552,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.231091611946054e-07
+1552,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.1658537891200972e-08
+1552,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdx, dTdx))",0.008354928639573699
+1552,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(dTdy), dTdy)",0.007869706590495532
+1552,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",3.231091611946054e-07
+1552,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.1658537891200972e-08
+1552,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdx, dTdx))",0.008354928639573699
+1552,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, add(dTdy, dTdy)))",0.007350858159064242
+1552,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.231091611946054e-07
+1552,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.1658537891200972e-08
+1552,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.008916399900332446
+1552,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(dTdy), dTdy)",0.007869706590495532
+1552,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.231091611946054e-07
+1552,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.1658537891200972e-08
+3649,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(dTdx, add(dTdx, dTdx))), mul(k, dTdx))",0.2073563883422087
+3649,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(add(dTdx, dTdx), dTdx), mul(k, dTdx))",0.13143136191260504
+3649,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",3.842642717397125e-05
+3649,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00010212211572925713
+3649,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(k, k), sub(k, mul(add(dTdx, k), add(dTdx, k))))",0.21707190671966234
+3649,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(mul(k, dTdy), _safe_div(k, k)), _safe_div(k, k)), _safe_div(add(k, k), k)), _safe_neg(k))",0.11912138855945183
+3649,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00013479892698204312
+3649,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",7.472954895984621e-07
+3649,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(_safe_neg(_safe_div(k, k)), _safe_div(k, k)), add(mul(k, dTdx), _safe_div(k, k))), _safe_div(k, k)), k)",0.18992818322389707
+3649,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(_safe_div(_safe_div(dTdx, k), _safe_neg(dTdx))), _safe_div(_safe_div(dTdy, k), dTdy))",0.13839093154643514
+3649,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(mul(k, dTdx), sub(dTdy, dTdx)))",0.00028642405239778036
+3649,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(dTdy, _safe_neg(mul(dTdy, k)))",0.00010212211572925713
+3649,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(dTdy, dTdy), sub(mul(dTdx, k), k))",0.2284033117522703
+3649,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(sub(_safe_div(dTdy, dTdy), mul(dTdy, k))), k))",0.138982601574474
+3649,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00013479892698204312
+3649,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",7.472954895984621e-07
+3649,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(sub(_safe_neg(_safe_div(dTdy, mul(k, dTdy))), _safe_div(dTdy, mul(k, dTdy))), _safe_div(dTdy, mul(k, dTdy)))",0.20743709996657136
+3649,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(add(dTdx, add(dTdx, add(dTdx, dTdx))), dTdx), dTdx), k)",0.1207584065090216
+3649,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00013479892698204312
+3649,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",7.472954895984621e-07
+1396,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(mul(add(dTdx, dTdx), dTdx)), mul(add(dTdx, dTdx), dTdx))",0.32512493194728903
+1396,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.288526491550135
+1396,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",5.167331840194578e-08
+1396,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00011705525970837072
+1396,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(sub(k, dTdx), add(k, k)), sub(add(k, k), sub(mul(k, k), add(k, k))))",0.28283722069288814
+1396,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(_safe_div(_safe_div(dTdx, dTdx), sub(k, dTdy))), _safe_neg(dTdy))",0.2765606971660703
+1396,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, sub(sub(mul(dTdx, k), dTdx), dTdx))",0.001164467892122073
+1396,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(dTdy), add(_safe_neg(mul(k, dTdy)), k))",0.00014836796553279803
+1396,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(mul(_safe_neg(add(dTdx, dTdx)), _safe_neg(dTdx)), _safe_neg(mul(_safe_neg(add(dTdx, dTdx)), _safe_neg(dTdx)))))",0.32512493194728903
+1396,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(dTdy, add(dTdy, add(dTdy, add(dTdy, dTdy)))), dTdy), sub(dTdy, k))",0.24712148272119958
+1396,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",5.167331840194578e-08
+1396,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(dTdy, _safe_neg(mul(dTdy, k)))",0.00011705525970837072
+1396,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdx, dTdx), _safe_neg(add(dTdx, dTdx)))",0.32512493194728903
+1396,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(add(add(dTdx, dTdx), dTdx), dTdx)), mul(dTdx, k))",0.2563064406762288
+1396,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(mul(k, dTdx), add(dTdx, dTdx)))",0.0005152177657106183
+1396,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdy, dTdy), mul(dTdy, k))",0.0004745331788136298
+1396,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(_safe_neg(dTdx), dTdx), add(add(dTdx, dTdx), dTdx)), mul(dTdx, k))",0.2630355699697085
+1396,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_div(_safe_div(dTdx, dTdx), sub(dTdy, k)), sub(add(sub(add(mul(dTdx, dTdx), mul(dTdy, dTdy)), _safe_div(_safe_div(dTdx, dTdx), sub(dTdy, k))), mul(mul(dTdx, dTdx), dTdy)), _safe_div(_safe_div(dTdx, dTdx), sub(dTdy, k))))",0.26584967197631615
+1396,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdx, dTdx), mul(k, dTdx))",0.0005152177657106183
+1396,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",4.763862915257988e-08
+3057,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, dTdx)",0.013483735102950404
+3057,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(add(dTdy, dTdy), dTdy))",0.021044179359174457
+3057,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",7.989590411657692e-06
+3057,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.13657089860835e-06
+3057,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, dTdx)",0.013483735102950404
+3057,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, add(dTdy, dTdy)))",0.021044179359174457
+3057,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",7.989590411657692e-06
+3057,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.13657089860835e-06
+3057,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, dTdx)",0.013483735102950404
+3057,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017644109080013636
+3057,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",7.989590411657692e-06
+3057,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.13657089860835e-06
+3057,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, dTdx)",0.013483735102950404
+3057,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017644109080013636
+3057,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",7.989590411657692e-06
+3057,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, _safe_neg(k))",1.13657089860835e-06
+3057,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, dTdx)",0.013483735102950404
+3057,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017644109080013636
+3057,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",7.989590411657692e-06
+3057,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.13657089860835e-06
+3749,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.05224893043864073
+3749,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05294094948511881
+3749,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.0000593964309132e-05
+3749,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.3320040605485412e-05
+3749,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.05224893043864073
+3749,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(mul(dTdy, dTdy), dTdy)",0.052884818862477784
+3749,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.0000593964309132e-05
+3749,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",2.3320040605485412e-05
+3749,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.05224893043864073
+3749,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05294094948511881
+3749,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.0000593964309132e-05
+3749,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.3320040605485412e-05
+3749,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.05224893043864073
+3749,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05294094948511881
+3749,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.0000593964309132e-05
+3749,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.3320040605485412e-05
+3749,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.05224893043864073
+3749,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(mul(dTdy, dTdy), dTdy)",0.052884818862477784
+3749,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.0000593964309132e-05
+3749,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.3320040605485412e-05
+2781,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(sub(add(dTdx, dTdx), _safe_div(dTdx, k))), mul(k, dTdx))",0.10835620010022998
+2781,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(mul(sub(k, dTdx), _safe_neg(dTdy)), _safe_div(dTdx, dTdx)), k)",0.10108967365805832
+2781,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, sub(mul(_safe_div(k, k), mul(dTdx, k)), dTdy))",0.0007700838607173619
+2781,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",8.090591116708874e-06
+2781,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.12567395707821682
+2781,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(_safe_div(dTdy, mul(dTdy, k)), _safe_neg(dTdy)))",0.10098333741267702
+2781,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, sub(sub(mul(dTdx, k), dTdx), dTdx))",0.002969407224862058
+2781,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00022951244552304407
+2781,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.12567395707821682
+2781,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(dTdy), mul(dTdy, k))",0.1105926193806741
+2781,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(add(add(dTdx, dTdx), dTdx), mul(dTdx, k))",0.002969407224862058
+2781,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00022951244552304407
+2781,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(_safe_div(dTdy, dTdy), add(dTdx, mul(dTdx, k))), sub(dTdy, k))",0.10775329502650888
+2781,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.1089177619128422
+2781,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(mul(k, dTdx), add(add(dTdx, dTdx), dTdx)))",0.002969407224862058
+2781,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdy, dTdy), mul(dTdy, k))",0.0009022608931932357
+2781,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_neg(dTdx), dTdx), mul(dTdx, k))",0.1080718918863038
+2781,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdy), _safe_div(_safe_div(dTdx, dTdx), _safe_neg(k)))",0.10108137853438295
+2781,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(mul(k, _safe_neg(dTdx)), add(dTdx, add(dTdx, dTdx)))",0.002969407224862058
+2781,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(k, dTdy))",0.00022951244552304407
+1307,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.029534369950114315
+1307,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, dTdy))",0.04686616161358476
+1307,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.9418783210763554e-06
+1307,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.4391367144055572e-05
+1307,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.029534369950114315
+1307,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(add(_safe_neg(dTdy), _safe_neg(dTdy)), _safe_div(_safe_div(dTdy, dTdy), k))",0.04359247560106293
+1307,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.9418783210763554e-06
+1307,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",2.4391367144055572e-05
+1307,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.029534369950114315
+1307,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, dTdy))",0.04686616161358476
+1307,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.9418783210763554e-06
+1307,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.4391367144055572e-05
+1307,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.029534369950114315
+1307,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, dTdy))",0.04686616161358476
+1307,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.9418783210763554e-06
+1307,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.4391367144055572e-05
+1307,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.029534369950114315
+1307,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(dTdy), dTdy)",0.04686616161358476
+1307,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.9418783210763554e-06
+1307,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.4391367144055572e-05
+2934,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.06618668155311991
+2934,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_div(_safe_div(k, k), sub(dTdx, k)), add(dTdy, dTdy))",0.08998184394894981
+2934,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.2009004901614162e-08
+2934,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.6724434337422878e-08
+2934,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.06618668155311991
+2934,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(_safe_neg(dTdy), add(_safe_neg(dTdy), add(_safe_neg(dTdy), add(_safe_neg(dTdy), _safe_neg(dTdy))))), mul(dTdy, add(dTdy, k)))",0.08404435542057494
+2934,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.2009004901614162e-08
+2934,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.6724434337422878e-08
+2934,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.06618668155311991
+2934,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(k, k), k), _safe_neg(k))",0.09331106333555073
+2934,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.2009004901614162e-08
+2934,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.6724434337422878e-08
+2934,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.06618668155311991
+2934,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(add(k, add(add(k, k), k)), add(k, k))), add(dTdx, mul(k, k)))",0.08318043511725137
+2934,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.2009004901614162e-08
+2934,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.6724434337422878e-08
+2934,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.06618668155311991
+2934,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_div(_safe_div(add(dTdx, dTdx), dTdx), sub(dTdy, k)), _safe_div(_safe_div(add(dTdx, dTdx), dTdx), _safe_neg(k)))",0.08645388755684123
+2934,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.2009004901614162e-08
+2934,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.6724434337422878e-08
+1967,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(dTdx, dTdx), mul(k, dTdx)), k)",0.34488911657275106
+1967,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.31495114718390077
+1967,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(add(sub(_safe_neg(dTdx), add(dTdx, dTdx)), dTdy), mul(k, dTdx)))",0.0025528972700564504
+1967,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(add(mul(dTdy, mul(k, dTdy)), dTdy), mul(dTdy, k))",0.0011405113572138855
+1967,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(_safe_div(add(dTdx, dTdx), dTdx), dTdx), dTdx), dTdx), k)",0.34420773188980247
+1967,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdy), mul(add(dTdy, dTdy), _safe_neg(dTdy)))",0.31426121251246897
+1967,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdx, add(dTdx, add(mul(_safe_neg(dTdx), mul(k, dTdx)), dTdx))), mul(dTdx, k))",0.0035498117503815103
+1967,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(add(mul(dTdy, k), sub(add(mul(dTdy, k), _safe_neg(k)), dTdx)), dTdy)",0.001287761176066472
+1967,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(sub(add(dTdy, dTdx), _safe_div(k, k)), _safe_div(add(k, k), k)), _safe_div(k, k)), _safe_div(add(k, k), k)), _safe_neg(k))",0.2988007066967516
+1967,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(add(dTdy, dTdy), add(dTdy, dTdy)), dTdy), sub(dTdy, k))",0.28484689140845504
+1967,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(add(add(add(dTdx, dTdx), dTdx), dTdx), mul(dTdx, k))",0.003397310822200502
+1967,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(sub(dTdy, _safe_div(dTdy, _safe_div(_safe_div(dTdy, dTdy), add(dTdy, add(dTdy, dTdy))))), _safe_neg(k))",0.002392355254602777
+1967,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(add(mul(dTdx, mul(k, k)), sub(sub(dTdx, k), k)), mul(k, k)))",0.329992656009651
+1967,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(add(dTdx, dTdx), dTdx)), mul(dTdx, k))",0.2938538546664162
+1967,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, sub(_safe_neg(k), mul(dTdx, sub(add(k, k), sub(_safe_neg(k), k)))))",0.004580703927446197
+1967,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, sub(k, mul(dTdy, k))))",0.0011405113450236874
+1967,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(_safe_div(add(dTdx, add(dTdx, dTdx)), mul(k, dTdx)), _safe_div(add(add(dTdx, add(dTdx, dTdx)), dTdx), mul(k, dTdx)))",0.2899085255800109
+1967,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(mul(dTdy, sub(add(dTdy, dTdy), _safe_neg(dTdy)))), _safe_div(_safe_div(dTdx, dTdx), sub(_safe_div(dTdx, dTdx), k)))",0.3147320121265176
+1967,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, add(k, mul(dTdx, add(add(k, k), k)))))",0.002743397274985909
+1967,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, sub(mul(dTdy, k), dTdy))",0.0011044422066455919
+3786,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_div(dTdy, dTdy), sub(k, mul(k, dTdx))))",0.31978676454971716
+3786,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(dTdx, dTdy), mul(sub(k, _safe_div(k, k)), sub(dTdx, dTdy)))",0.15912147628994955
+3786,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(sub(k, mul(k, sub(dTdx, dTdy))), dTdx))",0.0018953434818598778
+3786,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(k, dTdy))",0.00038621129272055696
+3786,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdx, dTdx), sub(dTdy, add(dTdx, dTdy)))",0.33589227466740335
+3786,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(add(add(sub(dTdy, _safe_div(k, k)), dTdy), sub(add(add(dTdy, dTdy), dTdy), _safe_div(k, k))), _safe_div(k, k)), _safe_neg(k))",0.13450373472620164
+3786,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, sub(mul(dTdx, k), dTdx))",0.0014306755148316853
+3786,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",3.683447023009542e-06
+3786,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(add(_safe_neg(dTdy), add(add(dTdx, dTdx), mul(dTdy, dTdx)))), dTdx)",0.3357316426676028
+3786,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(dTdx, sub(sub(sub(sub(mul(k, dTdx), dTdx), dTdx), dTdx), dTdx))",0.15557340779207396
+3786,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(sub(add(dTdx, dTdx), add(mul(mul(sub(dTdy, dTdx), mul(k, dTdx)), mul(k, dTdx)), k)), add(mul(k, dTdx), _safe_neg(k)))",0.0044030855477404564
+3786,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(dTdy, _safe_neg(mul(dTdy, k)))",0.00038621129272055696
+3786,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(k, sub(sub(sub(dTdx, k), add(k, k)), k))",0.23465638860785426
+3786,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(dTdy), mul(dTdy, k)))",0.16003813275060572
+3786,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(sub(sub(_safe_neg(k), _safe_neg(mul(k, dTdx))), _safe_neg(mul(mul(dTdx, dTdx), mul(k, k)))), dTdx)",0.002695962064442756
+3786,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00038621129272055696
+3786,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(sub(_safe_neg(add(mul(dTdy, dTdx), sub(dTdx, dTdy))), dTdx), dTdx)",0.33573164266766775
+3786,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(mul(add(dTdy, dTdy), _safe_div(dTdx, dTdy)), dTdx), k)",0.14623526299808765
+3786,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, sub(dTdx, add(k, mul(add(k, add(k, k)), _safe_neg(dTdx)))))",0.003865889255368369
+3786,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",3.683447023009542e-06
+1697,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(dTdx, add(add(dTdx, dTdx), dTdx))",0.41672594600390417
+1697,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.6837048288646448
+1697,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, add(k, mul(k, dTdx))))",0.0013988513682357164
+1697,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(sub(dTdy, dTdx), mul(dTdy, sub(mul(k, dTdx), sub(_safe_div(dTdx, dTdx), k))))",0.004107851364591402
+1697,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(dTdx, add(add(dTdx, dTdx), dTdx))",0.41672594600390417
+1697,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.6837048288646448
+1697,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(mul(mul(dTdx, mul(mul(dTdx, dTdx), sub(dTdx, k))), sub(dTdy, k)), mul(dTdx, k))",0.0053063551406798285
+1697,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(dTdy), add(k, mul(dTdx, add(add(k, k), k))))",0.004030821103393132
+1697,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(dTdx, sub(sub(dTdx, add(_safe_neg(dTdx), mul(dTdx, _safe_neg(dTdx)))), add(_safe_neg(dTdx), mul(_safe_neg(dTdx), dTdx))))",0.41054188365595523
+1697,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.6837048288646448
+1697,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.0005610933632061768
+1697,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(dTdy, sub(sub(dTdy, dTdx), mul(k, dTdy)))",0.002448080256088098
+1697,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(add(_safe_div(mul(k, mul(dTdy, dTdy)), add(k, k)), dTdx), dTdx), dTdx)",0.657382366217363
+1697,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.6837048288646448
+1697,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, sub(_safe_neg(k), mul(add(k, k), dTdx)))",0.00546725615456326
+1697,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, sub(mul(k, dTdx), _safe_neg(sub(mul(k, dTdx), _safe_neg(k))))))",0.0035320989960629526
+1697,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(add(dTdx, dTdx), mul(_safe_neg(mul(dTdx, dTdx)), dTdx)), dTdx)",0.6573744833876665
+1697,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.6837048288646448
+1697,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(mul(add(k, mul(k, dTdx)), _safe_neg(dTdx)), mul(dTdy, dTdy))",0.0013759302308597727
+1697,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(mul(dTdy, k)), sub(sub(sub(dTdx, dTdy), dTdy), dTdy))",0.004930578097990582
+2863,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(add(dTdx, dTdx), dTdx)), mul(k, dTdx))",0.18079208809596628
+2863,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_div(_safe_div(add(k, k), k), k), dTdy)",0.18164752085154726
+2863,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(mul(k, dTdx), _safe_neg(dTdx)))",8.148314304073923e-05
+2863,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",8.148314304073923e-05
+2863,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(dTdx, sub(add(mul(dTdy, k), sub(dTdy, k)), k)), sub(add(k, k), mul(k, add(dTdx, k))))",0.18872292680173317
+2863,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(add(_safe_neg(dTdy), _safe_div(_safe_div(add(k, k), k), add(dTdy, k))), _safe_div(_safe_div(k, k), add(dTdy, k)))",0.1732657558394795
+2863,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",8.148314304073923e-05
+2863,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",3.384736935174715e-08
+2863,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(sub(dTdx, sub(dTdx, dTdy)), _safe_div(k, k)), dTdx), _safe_div(add(add(k, k), add(add(k, k), k)), k)), k)",0.15980453490770027
+2863,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(mul(sub(add(dTdy, dTdy), sub(dTdx, dTdy)), dTdy), mul(dTdy, dTdy))",0.20848381132930202
+2863,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(dTdx, k))",8.148314304073923e-05
+2863,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",3.384736935174715e-08
+2863,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(add(k, k), add(dTdx, k)), k), _safe_neg(k))",0.18091794578019058
+2863,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(sub(_safe_div(dTdy, dTdy), mul(dTdy, k))), k))",0.19080587996403833
+2863,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(mul(k, dTdx), add(dTdx, dTdx)))",0.000330280945929573
+2863,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",8.148314304073923e-05
+2863,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_neg(add(dTdx, dTdx)), add(dTdx, dTdx)), mul(dTdx, k))",0.1729073320565025
+2863,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(dTdx, dTdx), dTdx), k)",0.1895060941808168
+2863,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",8.148314304073923e-05
+2863,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",3.384736935174715e-08
+2622,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdx, mul(dTdx, dTdx)))",0.22229687443043866
+2622,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.22606998137689271
+2622,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(sub(dTdx, mul(dTdx, k)), _safe_neg(dTdx))",0.0015491255166887403
+2622,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(mul(mul(dTdy, k), mul(mul(dTdy, k), dTdy)), mul(k, dTdy))",0.0010277514536650917
+2622,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.2225583606170357
+2622,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(mul(_safe_neg(dTdy), dTdy), _safe_div(_safe_div(dTdy, k), add(dTdy, dTdy)))",0.23303453655953643
+2622,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, sub(sub(mul(dTdx, k), dTdx), dTdx))",0.0026550862455780545
+2622,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdy, dTdy), mul(dTdy, k))",0.0017048895180531254
+2622,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(mul(dTdx, dTdx)), _safe_neg(dTdx))",0.22229687443043866
+2622,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.22606998137689271
+2622,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(mul(k, dTdx), _safe_neg(dTdx)))",0.0009073028859437541
+2622,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(dTdy, sub(dTdy, mul(dTdy, k)))",0.0017048895180531254
+2622,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.2225583606170357
+2622,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.22606998137689271
+2622,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(mul(k, dTdx), add(add(dTdx, dTdx), dTdx)))",0.0026550862455780545
+2622,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(dTdy), sub(k, mul(add(dTdy, dTdy), k)))",0.001481392174210614
+2622,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.2225583606170357
+2622,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdy), _safe_div(_safe_div(dTdx, dTdx), sub(dTdy, sub(add(_safe_div(dTdx, dTdx), _safe_div(dTdx, dTdx)), sub(dTdy, k)))))",0.21458597768303125
+2622,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(mul(add(k, mul(add(k, k), _safe_neg(dTdx))), _safe_neg(dTdx)), dTdx)",0.0021122055118656573
+2622,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, sub(mul(dTdy, k), dTdy))",0.0017048895180531254
+456,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(dTdx, dTdx), dTdx), mul(k, dTdx)), k)",0.11174733639060891
+456,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.07336215744025641
+456,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00014660972621300075
+456,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.897131085072697e-06
+456,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdx, dTdx), add(dTdx, _safe_div(_safe_div(k, dTdx), mul(k, k))))",0.11918735449526788
+456,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.07336215744025641
+456,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00014660972621300075
+456,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.897131085072697e-06
+456,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdx, dTdx), add(dTdx, dTdx))",0.1354432278237614
+456,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.07336215744025641
+456,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.2437099924353014e-05
+456,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.897131085072697e-06
+456,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdx), mul(dTdy, dTdy))",0.12769178570198877
+456,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.07336215744025641
+456,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(_safe_neg(dTdx), mul(k, dTdx)))",0.00014660972621300075
+456,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.897131085072697e-06
+456,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(add(dTdx, dTdx), dTdx), dTdx)",0.13563678404250973
+456,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.07336215744025641
+456,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.2437099924353014e-05
+456,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.897131085072697e-06
+3743,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.004058850849252007
+3743,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, dTdx)",0.003652483596040816
+3743,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.1655393721587768e-08
+3743,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",5.997039716547287e-07
+3743,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.004058850849252007
+3743,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.003107909777768121
+3743,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.1655393721587768e-08
+3743,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",5.997039716547287e-07
+3743,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.004058850849252007
+3743,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.003107909777768121
+3743,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.1655393721587768e-08
+3743,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",5.997039716547287e-07
+3743,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.004058850849252007
+3743,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.003107909777768121
+3743,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.1655393721587768e-08
+3743,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",5.997039716547287e-07
+3743,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.004058850849252007
+3743,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.003107909777768121
+3743,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.1655393721587768e-08
+3743,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",5.997039716547287e-07
+2514,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(add(dTdx, dTdx), add(add(dTdx, dTdx), add(dTdx, dTdx))), dTdx), mul(dTdx, k)), k)",0.13943781537258784
+2514,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, add(add(dTdy, dTdy), dTdy))",0.24673150478381117
+2514,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(mul(k, dTdx), mul(add(dTdx, dTdx), mul(k, dTdx))))",0.0005040062344275705
+2514,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00014888956555200223
+2514,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(dTdy), _safe_neg(mul(dTdy, k)))",0.2028490679677698
+2514,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(sub(dTdy, _safe_div(k, k)), _safe_div(k, k)), _safe_div(k, k)), _safe_div(k, k)), _safe_neg(k))",0.21031300202365485
+2514,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00015487510166719803
+2514,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(dTdy), add(mul(k, dTdy), k))",0.00015430102598880404
+2514,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(dTdy, _safe_div(k, k)), _safe_div(add(dTdx, dTdx), dTdx)), _safe_div(add(dTdx, dTdx), dTdx)), _safe_neg(k))",0.1568266196137642
+2514,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(mul(add(dTdy, dTdy), dTdy), _safe_div(_safe_div(dTdy, k), dTdy))",0.23608320955668402
+2514,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(dTdx, k))",0.00015487510166719803
+2514,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00014888956555200223
+2514,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(add(_safe_neg(k), sub(_safe_neg(k), k)), mul(k, k)))",0.17774481712559528
+2514,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(dTdy), mul(dTdy, k)))",0.23650109880870335
+2514,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.2131723295514168e-05
+2514,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00014888956555200223
+2514,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(add(mul(dTdx, dTdy), dTdx), dTdx), add(dTdx, dTdx))",0.21605700025744443
+2514,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(mul(add(add(dTdy, dTdy), dTdy), _safe_div(dTdx, dTdy)), dTdx), k)",0.21801920410046832
+2514,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(sub(mul(k, dTdx), dTdx))",0.00015487510166719803
+2514,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",3.661082775405226e-05
+2706,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(dTdx, dTdx), mul(k, dTdx)), k)",0.036779001870472824
+2706,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, dTdy))",0.033948553238292115
+2706,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.381402768303006e-05
+2706,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.5673782944946296e-06
+2706,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.03924303452117498
+2706,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(add(_safe_neg(dTdy), _safe_neg(dTdy)), _safe_div(_safe_div(k, k), add(dTdy, k)))",0.03144485886994407
+2706,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.381402768303006e-05
+2706,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.5673782944946296e-06
+2706,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.03924303452117498
+2706,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.03564031493234303
+2706,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",1.381402768303006e-05
+2706,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.5673782944946296e-06
+2706,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(_safe_div(_safe_neg(k), mul(k, k)), dTdx))",0.036858727127378095
+2706,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, dTdy))",0.033948553238292115
+2706,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.381402768303006e-05
+2706,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.5673782944946296e-06
+2706,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.03924303452117498
+2706,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(dTdy, _safe_div(_safe_div(dTdx, dTdx), sub(dTdy, k))))",0.03292297157035044
+2706,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",1.381402768303006e-05
+2706,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.5673782944946296e-06
+3726,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(dTdx, add(dTdx, dTdx))), mul(k, dTdx))",0.2103515380805097
+3726,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.3506335979078288
+3726,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(mul(k, dTdx), _safe_neg(dTdx)))",0.00040217031177045286
+3726,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",7.133687574554601e-05
+3726,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(add(dTdx, dTdx), _safe_div(_safe_div(k, dTdx), mul(k, k))))",0.2162913029505317
+3726,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(sub(mul(sub(dTdy, dTdx), _safe_neg(dTdy)), dTdy), dTdy)",0.3341024339731805
+3726,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00040217031177045286
+3726,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",7.133687574554601e-05
+3726,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(dTdx), add(add(_safe_div(_safe_div(dTdy, k), mul(dTdx, dTdy)), _safe_div(_safe_div(dTdy, k), mul(dTdx, dTdy))), dTdx))",0.21590661749331636
+3726,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.3506335979078288
+3726,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00040217031177045286
+3726,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00030363746407003315
+3726,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(dTdy, dTdy), dTdy), sub(_safe_div(dTdy, dTdy), k))",0.2151597731710458
+3726,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(mul(dTdy, _safe_neg(dTdy)), dTdy)",0.35061155160475943
+3726,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(_safe_neg(dTdx), mul(k, dTdx)))",0.00040217031177045286
+3726,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.00030363746407003315
+3726,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(k), mul(k, k))",0.2255143602100116
+3726,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdy), _safe_div(_safe_div(dTdx, dTdx), _safe_neg(k)))",0.3516123405082326
+3726,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",6.111151715975072e-05
+3726,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",7.133687574554601e-05
+1173,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(dTdx, dTdx), mul(k, dTdx)), k)",0.03687004140013798
+1173,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.02625906723793906
+1173,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00014190785865938124
+1173,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.3033341709180784e-06
+1173,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_div(dTdx, dTdx), _safe_neg(k)))",0.04066777530530472
+1173,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(dTdy, mul(dTdy, _safe_neg(add(k, k))))",0.02621815839358908
+1173,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.414866261760302e-05
+1173,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.3033341709180784e-06
+1173,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(mul(k, dTdx), _safe_div(k, k)), _safe_neg(k))",0.03740586814329921
+1173,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(dTdy, dTdy), sub(mul(k, add(dTdy, dTdy)), k))",0.02458595128951524
+1173,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",3.414866261760302e-05
+1173,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.3033341709180784e-06
+1173,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(k), mul(k, k)))",0.04120360254934368
+1173,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(dTdy), mul(k, dTdy))",0.02492503623719232
+1173,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(dTdx, k))",0.00014190785865938124
+1173,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.3033341709180784e-06
+1173,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(dTdy), mul(dTdy, k)))",0.040670410378354824
+1173,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdy), _safe_div(_safe_div(dTdx, dTdx), _safe_neg(k)))",0.022333039987874552
+1173,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.414866261760302e-05
+1173,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.3033341709180784e-06
+1051,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, dTdx))",0.06900074143573402
+1051,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(k, mul(add(k, dTdy), k))",0.04692157260182899
+1051,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",8.025285354293611e-05
+1051,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",8.048022777218809e-05
+1051,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(add(k, k), k), k), k), mul(k, k))",0.058080899699604484
+1051,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(dTdx, dTdx), add(k, _safe_div(k, k)))",0.04657018039440801
+1051,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",8.025285354293611e-05
+1051,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",8.048022777218809e-05
+1051,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(_safe_neg(dTdy), _safe_neg(mul(k, mul(dTdx, dTdy)))), mul(dTdy, add(k, k)))",0.05712075772325687
+1051,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, dTdy)",0.057660613300810765
+1051,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",8.025285354293611e-05
+1051,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",8.048022777218809e-05
+1051,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_div(dTdy, k), add(dTdy, dTdy)))",0.06225530146058966
+1051,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(dTdy), mul(dTdy, add(k, k))))",0.04992856487714181
+1051,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(add(_safe_neg(dTdx), mul(k, dTdx)))",0.0005410444214443608
+1051,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.0006537773959171921
+1051,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, dTdx))",0.06900074143573402
+1051,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(dTdx, dTdx), add(k, _safe_div(dTdx, dTdx)))",0.04657018039440801
+1051,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",8.025285354293611e-05
+1051,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",8.048022777218809e-05
+2297,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(dTdx, dTdx), dTdx), mul(sub(_safe_div(dTdx, dTdx), mul(k, dTdx)), _safe_div(sub(dTdx, k), add(k, dTdx)))), k)",0.2507793549151282
+2297,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, add(dTdy, dTdx))",0.41859910911991516
+2297,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",6.573872949192112e-05
+2297,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",0.00014421617121811842
+2297,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(_safe_div(_safe_div(add(k, add(k, k)), k), mul(dTdx, k)), dTdx)",0.2705459025792482
+2297,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(add(mul(dTdy, dTdy), add(dTdy, dTdy)), add(_safe_neg(mul(dTdy, dTdy)), dTdy))",0.41828435874436204
+2297,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(k, dTdx))",0.0004239587720973437
+2297,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(add(_safe_div(dTdx, dTdx), _safe_neg(k)), dTdy)",0.00048227136410524416
+2297,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(add(dTdx, dTdy), _safe_div(k, k)), _safe_div(k, k)), _safe_div(sub(add(k, k), sub(dTdy, k)), k)), _safe_neg(k))",0.24331419878723246
+2297,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(mul(dTdy, dTdy), mul(mul(dTdy, dTdy), sub(dTdx, dTdy)))",0.4189515840376803
+2297,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",6.573872949192112e-05
+2297,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(mul(mul(dTdy, _safe_neg(mul(dTdy, k))), _safe_neg(mul(dTdy, k))), mul(dTdy, k))",0.002240069704065648
+2297,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(_safe_div(add(_safe_div(dTdx, k), add(add(_safe_div(dTdx, k), _safe_div(dTdx, k)), _safe_div(dTdx, k))), mul(dTdx, dTdx)), dTdx)",0.2550944237349114
+2297,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, add(dTdy, dTdx))",0.41859910911991516
+2297,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(sub(sub(_safe_neg(k), mul(dTdx, k)), mul(dTdy, k)), dTdx)",0.0012285311727368408
+2297,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdy, dTdy), mul(dTdy, k))",0.0015320237903273047
+2297,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(_safe_div(_safe_neg(dTdy), add(add(dTdy, dTdy), dTdy)))",0.2091973648864001
+2297,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, add(dTdx, add(add(mul(dTdy, dTdx), add(mul(dTdy, dTdx), dTdy)), dTdy)))",0.4179480924456852
+2297,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",6.573872949192112e-05
+2297,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(_safe_neg(mul(mul(dTdy, k), dTdy)), mul(dTdy, k))",0.0007951141096492374
+1915,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.00665959242081844
+1915,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.010536109655860127
+1915,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",9.87830983836322e-07
+1915,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.2919818387688755e-05
+1915,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.00665959242081844
+1915,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.010536109655860127
+1915,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",9.87830983836322e-07
+1915,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",2.2919818387688755e-05
+1915,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.00665959242081844
+1915,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.010536109655860127
+1915,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",9.87830983836322e-07
+1915,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.2919818387688755e-05
+1915,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.00665959242081844
+1915,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.010536109655860127
+1915,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",9.87830983836322e-07
+1915,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(dTdy), k)",2.2919818387688755e-05
+1915,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,dTdy,0.006896523975733208
+1915,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.010536109655860127
+1915,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",9.87830983836322e-07
+1915,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.2919818387688755e-05
+830,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.046381225120407196
+830,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05286092963567996
+830,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",2.455309508677179e-06
+830,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.4891299575388486e-06
+830,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.046381225120407196
+830,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05286092963567996
+830,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",2.455309508677179e-06
+830,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",2.4891299575388486e-06
+830,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.046381225120407196
+830,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05286092963567996
+830,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",2.455309508677179e-06
+830,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.4891299575388486e-06
+830,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.046381225120407196
+830,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05286092963567996
+830,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",2.455309508677179e-06
+830,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",2.4891299575388486e-06
+830,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.046381225120407196
+830,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.05286092963567996
+830,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00026443769471378006
+830,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",2.4891299575388486e-06
+778,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(add(add(k, k), add(k, k)), add(k, k)), k), mul(k, dTdx)), k)",0.2227108597390332
+778,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.1854944397494878
+778,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdx, dTdx), mul(k, dTdx))",0.0006317614220755262
+778,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(k, dTdy))",0.0001155504081067533
+778,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(sub(_safe_div(add(dTdx, dTdx), dTdx), dTdx), dTdx), dTdx), k)",0.272996438064829
+778,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(_safe_neg(add(dTdy, dTdy)), _safe_neg(add(dTdy, dTdy))), mul(dTdy, add(dTdx, k)))",0.17969802472184943
+778,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(k, dTdx))",0.00024314469028961506
+778,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",3.418842920342685e-05
+778,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(sub(add(sub(add(dTdy, dTdx), _safe_div(k, k)), dTdx), _safe_div(k, k)), _safe_div(k, k)), _safe_neg(k))",0.26117704040391393
+778,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(dTdy, add(dTdy, add(dTdy, dTdy))), dTdy), sub(dTdy, k))",0.17968210358406378
+778,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(mul(k, dTdx)), sub(add(_safe_div(k, k), sub(sub(dTdy, dTdx), dTdx)), dTdx))",0.0011746670706145104
+778,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(add(dTdy, dTdy), _safe_neg(mul(dTdy, k)))",0.00036831474133435904
+778,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(dTdx), _safe_neg(_safe_div(_safe_neg(k), mul(k, k))))",0.2753051654186701
+778,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(add(dTdx, add(dTdx, dTdx)), dTdx)), mul(dTdx, k))",0.17971353966816137
+778,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, sub(sub(_safe_neg(k), mul(add(k, k), dTdx)), mul(k, dTdx)))",0.001253751316527556
+778,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.0001155504081067533
+778,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdx, dTdx), add(dTdx, dTdx))",0.3012747440850677
+778,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(add(k, k), k), k), _safe_neg(k))",0.18139927229696978
+778,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(sub(add(dTdx, dTdx), _safe_neg(dTdx)), mul(k, dTdx))",0.0012865341393954433
+778,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(mul(dTdy, k)), dTdy)",0.0001155504081067533
+1316,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdx),0.010524553054267544
+1316,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017228917057768516
+1316,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",3.779682020264262e-07
+1316,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.80018480090286e-05
+1316,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(sub(dTdy, dTdx), dTdx)",0.012399912494464366
+1316,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017228917057768516
+1316,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.779682020264262e-07
+1316,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",1.80018480090286e-05
+1316,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, dTdx))",0.012415780075188738
+1316,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(dTdy, add(dTdy, dTdy))",0.019703625779031664
+1316,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",3.779682020264262e-07
+1316,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.80018480090286e-05
+1316,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, dTdx))",0.012415780075188738
+1316,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017228917057768516
+1316,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.779682020264262e-07
+1316,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",1.80018480090286e-05
+1316,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, dTdx))",0.012415780075188738
+1316,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.017228917057768516
+1316,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",3.779682020264262e-07
+1316,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",1.80018480090286e-05
+3549,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(dTdx, add(dTdx, dTdx)), k)",0.01568856038643642
+3549,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.018334718442668377
+3549,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",2.8799554691284446e-06
+3549,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",6.407417454387264e-07
+3549,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(dTdx, _safe_neg(k)), mul(sub(k, _safe_neg(k)), k))",0.015880248221983244
+3549,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.018334718442668377
+3549,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",2.8799554691284446e-06
+3549,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",6.407417454387264e-07
+3549,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(dTdx, mul(k, add(dTdx, dTdx)))",0.015688560327968986
+3549,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(add(dTdy, dTdy)), dTdy)",0.02155820227071427
+3549,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdx))",2.8799554691284446e-06
+3549,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",6.407417454387264e-07
+3549,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, add(dTdx, dTdx))",0.02073826317857052
+3549,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.018334718442668377
+3549,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",2.8799554691284446e-06
+3549,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdy, k))",6.407417454387264e-07
+3549,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(dTdx, dTdx), dTdx)",0.02073826317857052
+3549,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.018334718442668377
+3549,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(dTdx, k))",2.8799554691284446e-06
+3549,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(k, dTdy))",6.407417454387264e-07
+3337,0,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_div(sub(_safe_div(add(dTdx, dTdx), dTdx), mul(k, dTdx)), k)",0.32263016190471794
+3337,0,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,_safe_neg(dTdy),0.24179465886216406
+3337,0,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(add(k, mul(dTdx, k)), dTdx))",0.0008459557151612794
+3337,0,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.0002394848742563852
+3337,1,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, add(add(dTdx, dTdx), dTdx))",0.36018417380464385
+3337,1,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(add(add(_safe_neg(dTdy), add(_safe_neg(dTdy), _safe_neg(dTdy))), add(_safe_neg(dTdy), _safe_neg(dTdy))), mul(dTdy, add(k, sub(dTdx, mul(dTdx, dTdx)))))",0.20190845975989422
+3337,1,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(dTdx, mul(add(mul(k, mul(_safe_neg(dTdx), mul(k, dTdx))), k), dTdx))",0.001366760805946776
+3337,1,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(k), dTdy)",5.5759052095289145e-06
+3337,2,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(mul(dTdx, dTdx), dTdx)",0.3446501112827607
+3337,2,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_div(add(dTdy, dTdy), dTdy), sub(sub(mul(dTdy, k), _safe_neg(dTdy)), k))",0.2296359811091704
+3337,2,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"sub(add(dTdx, dTdx), mul(k, dTdx))",0.0007742143126024274
+3337,2,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(dTdy, _safe_neg(mul(dTdy, k)))",0.0002394848742563852
+3337,3,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(_safe_neg(add(dTdx, add(dTdx, dTdx))), sub(mul(dTdx, dTdy), dTdx))",0.36018878682441663
+3337,3,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"_safe_div(_safe_neg(add(add(dTdx, dTdx), add(add(dTdx, dTdx), dTdx))), mul(dTdx, k))",0.20188037433347758
+3337,3,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"_safe_neg(mul(add(k, mul(add(add(k, k), k), dTdx)), dTdx))",0.0024551918683320103
+3337,3,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"sub(dTdy, mul(dTdy, k))",0.0002394848742563852
+3337,4,test,dm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(add(add(dTdx, dTdx), dTdx), dTdx)",0.36018417380464385
+3337,4,test,dm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_div(_safe_div(dTdx, dTdx), sub(_safe_div(dTdx, dTdx), k)), _safe_div(_safe_div(dTdx, dTdx), sub(_safe_div(dTdx, dTdx), k)))",0.229716265404721
+3337,4,test,physdm_fill,qx,keep_n_real,0,131072,independent,131072,0,"mul(dTdx, sub(_safe_neg(mul(dTdx, k)), add(k, mul(dTdx, k))))",0.0010910625775690144
+3337,4,test,physdm_fill,qy,keep_n_real,0,131072,independent,131072,0,"add(_safe_neg(mul(dTdy, k)), dTdy)",0.0002394848742563852

@@ -1,1 +1,0 @@
-"""Placeholder for rigid body equations module"""

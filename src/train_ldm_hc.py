@@ -400,10 +400,6 @@ def main():
         accelerator=accelerator,
         loss_cfg=loss_cfg,
         physics_loss_fn=physics_fn,
-        channel_norm=USE_PER_CHANNEL_NORM,
-        latent_mean_c=latent_mean_c_t,
-        latent_std_c=latent_std_c_t,
-        x0_aux_weight = 0.5
         x0_aux_weight=X0_AUX_WEIGHT,
     )
 

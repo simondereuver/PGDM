@@ -15,13 +15,6 @@ def ensure_parent_dir(path: str) -> None:
 
 
 def append_csv_row(csv_path: str, row: dict[str, Any]) -> None:
-<<<<<<< HEAD
-    ensure_parent_dir(csv_path)
-    exists = os.path.exists(csv_path)
-    with open(csv_path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(row.keys()))
-        if not exists:
-=======
     """
     Append one dictionary row to a CSV file while preserving the existing
     header order. This avoids corrupting rows when different code paths
@@ -64,7 +57,6 @@ def append_csv_row(csv_path: str, row: dict[str, Any]) -> None:
             extrasaction="raise",
         )
         if write_header:
->>>>>>> origin
             writer.writeheader()
         writer.writerow(row)
         f.flush()
