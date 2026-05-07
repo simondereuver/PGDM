@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import Optional, Callable, Any
 
 def alpha(sigma):
-    # sigma can be scalar or broadcastable tensor
     return 1.0 / (1.0 + sigma**2)
 
 @dataclass
@@ -68,9 +67,6 @@ class DiffusionInterface:
 
 
 def _broadcast_sigma(sigma: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """
-    sigma: (B,) or scalar (), returns broadcastable (B,1,1,...) like x.
-    """
     B = x.shape[0]
     if sigma.ndim == 0:
         s = sigma.expand(B)

@@ -187,7 +187,6 @@ def _normalize_columns(df: pd.DataFrame, source_name: str) -> pd.DataFrame:
         "true_form_fit_mae",
     }
     out = _to_numeric(out, [c for c in numeric_cols if c in out.columns])
-    # Repair heat metrics if q_mse/q_mae/q_r2 columns are corrupted or unreliable.
     if str(out["track"].iloc[0]).strip() == "heat_conduction":
         for c in ["qx_mse", "qy_mse", "qx_mae", "qy_mae", "qx_r2", "qy_r2", "qx_r2_clipped", "qy_r2_clipped"]:
             if c in out.columns:
@@ -480,7 +479,6 @@ def paired_deltas(
                 a_vals = paired[f"{metric}_a"]
                 b_vals = paired[f"{metric}_b"]
 
-                # Convert booleans / boolean-like strings to numeric
                 bool_map = {
                     True: 1.0,
                     False: 0.0,

@@ -85,7 +85,7 @@ class CorrectorCacheNSDataset(Dataset):
             pad_to_hw=None,
             pad_multiple=None,
             dtype=np.float32,
-        )  # (3,H+1,W+1)
+        )
 
         valid_mask = torch.from_numpy(valid_mask_np).float()
         return field_pred_phys, field_gt_phys, cond, valid_mask

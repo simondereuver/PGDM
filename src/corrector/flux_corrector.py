@@ -44,8 +44,6 @@ class FluxCorrectorConfig:
 
 class FluxCorrector3D(nn.Module):
     """
-    Residual corrector in physical flux space.
-
     Input:
       flux_in_phys : (B, C, T, H, W)
       cond["maps"] : (B, Cmap, H, W)
@@ -53,8 +51,6 @@ class FluxCorrector3D(nn.Module):
 
     Output:
       flux_corr_phys : (B, C, T, H, W)
-
-    The model predicts delta_q and returns q_in + delta_q.
     """
     def __init__(self, cfg: FluxCorrectorConfig = FluxCorrectorConfig()):
         super().__init__()
@@ -125,9 +121,5 @@ def apply_flux_corrector(
     flux_phys: torch.Tensor,
     cond: Dict[str, torch.Tensor],
 ) -> torch.Tensor:
-    """
-    Convenience wrapper.
-    flux_phys: (B,C,T,H,W) physical flux
-    """
     corrector.eval()
     return corrector(flux_phys, cond)

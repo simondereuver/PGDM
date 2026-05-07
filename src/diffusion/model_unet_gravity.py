@@ -124,7 +124,6 @@ class Unet(nn.Module, DiffusionInterface):
 
             self.cond_adapter = cond_adapter_cls(**adapter_kwargs)
 
-        # Early map injection.
         self.conv_in = nn.Conv3d(
             in_ch + self.cond_map_channels,
             channels[0],
@@ -272,14 +271,12 @@ class Unet(nn.Module, DiffusionInterface):
             )
 
         if maps.ndim == 4:
-            # Old/static path: (B,C,H,W) -> repeat over time.
             if maps.shape[-2:] != (Hx, Wx):
                 maps = F.interpolate(maps, size=(Hx, Wx), mode="area")
             maps_3d = maps[:, :, None].expand(-1, -1, T, -1, -1)
             return maps_3d
 
         if maps.ndim == 5:
-            # New/time-aware path: (B,C,T,H,W)
             if not self.time_aware_map_conditioning:
                 raise ValueError(
                     "Received time-aware cond maps (B,C,T,H,W), "
@@ -298,11 +295,6 @@ class Unet(nn.Module, DiffusionInterface):
         raise ValueError(f"cond maps must be 4D or 5D, got shape {tuple(maps.shape)}")
 
     def forward(self, x: torch.Tensor, sigma: torch.Tensor, cond: dict | None = None) -> torch.Tensor:
-        """
-        x: (B,in_ch,T,H,W)
-        sigma: (B,) or scalar
-        cond: dict with maps/vec
-        """
         B = x.shape[0]
         self._debug_forward_count += 1
 
@@ -311,7 +303,7 @@ class Unet(nn.Module, DiffusionInterface):
         else:
             sigma_vec = sigma.view(B, -1)[:, 0]
 
-        temb = self.sig_embed(B, sigma_vec)  # (B,temb_ch)
+        temb = self.sig_embed(B, sigma_vec)
 
         adapted = self.cond_adapter(
             x=x,

@@ -71,9 +71,6 @@ def _boundary_mse(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _smoothness_loss(x: torch.Tensor) -> torch.Tensor:
-    """
-    x: (B,1,T,H,W)
-    """
     loss = x.new_zeros(())
     if x.shape[2] > 1:
         loss = loss + (x[:, :, 1:] - x[:, :, :-1]).pow(2).mean()
@@ -92,10 +89,6 @@ def _differentiable_inverse_fit_single_mass_from_phi(
     beta: float,
     known_mass: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    """
-    Differentiable inverse fit used only as an auxiliary self-consistency signal.
-    The dominant physics supervision should come from the GT source trajectory.
-    """
     if phi_seq.ndim != 5 or phi_seq.shape[1] != 1:
         raise ValueError(f"phi_seq must be (B,1,T,H,W), got {tuple(phi_seq.shape)}")
 
@@ -145,21 +138,6 @@ def make_single_mass_potential_corrector_loss(
 ):
     """
     Forward, GT-trajectory-dominant gravity loss.
-
-    This version is intentionally closer to the heat pipeline:
-      predict phi
-      use the known GT source trajectory (init_pos + velocity) to build a law target
-      compute field / PDE / BC losses against that forward target
-      keep inverse-fit losses only as smaller auxiliary self-consistency terms
-
-    L_total = w_sup * L_sup + w_stay * L_stay + w_phys * L_phys
-
-    L_phys  = w_pde * L_poisson
-            + w_law * L_law
-            + w_bc * L_bc
-            + w_smooth * L_smooth
-            + w_traj_recon * L_traj_recon
-            + w_phi_recon * L_phi_recon
 
     Term meanings
     -------------

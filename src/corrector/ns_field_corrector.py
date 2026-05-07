@@ -44,8 +44,6 @@ class NSFieldCorrectorConfig:
 
 class NSFieldCorrector3D(nn.Module):
     """
-    Residual corrector on a native common NS canvas.
-
     Native common canvas contract (minimal):
       input/output shape: (B, 3, T, H+1, W+1)
 
@@ -81,10 +79,6 @@ class NSFieldCorrector3D(nn.Module):
         nn.init.zeros_(self.out_conv.bias)
 
     def _maps_to_canvas(self, maps: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
-        """
-        maps: (B,C,H,W) on center grid
-        returns maps lifted to the native common canvas spatial size.
-        """
         if maps.ndim != 4:
             raise ValueError(f"maps must be (B,C,H,W), got {tuple(maps.shape)}")
 
@@ -92,7 +86,6 @@ class NSFieldCorrector3D(nn.Module):
         if (h0, w0) == (target_h, target_w):
             return maps
 
-        # Common case for the native NS canvas: (H,W) -> (H+1,W+1)
         if (h0 + 1, w0 + 1) == (target_h, target_w):
             return F.pad(maps, pad=(0, 1, 0, 1), mode="replicate")
 
@@ -103,8 +96,8 @@ class NSFieldCorrector3D(nn.Module):
         if "maps" not in cond or "vec" not in cond:
             raise KeyError("cond must contain 'maps' and 'vec'")
 
-        maps = cond["maps"].float()   # (B,Cmap,H,W)
-        vec = cond["vec"].float()     # (B,D)
+        maps = cond["maps"].float()   
+        vec = cond["vec"].float()     
 
         if maps.shape[1] != self.cfg.cond_map_ch:
             raise ValueError(
@@ -115,11 +108,11 @@ class NSFieldCorrector3D(nn.Module):
                 f"cond['vec'] dim mismatch: expected {self.cfg.cond_vec_dim}, got {vec.shape[1]}"
             )
 
-        maps_canvas = self._maps_to_canvas(maps, target_h=Hc, target_w=Wc)   # (B,Cmap,Hc,Wc)
-        maps_t = maps_canvas.unsqueeze(2).expand(-1, -1, T, -1, -1)          # (B,Cmap,T,Hc,Wc)
+        maps_canvas = self._maps_to_canvas(maps, target_h=Hc, target_w=Wc)   
+        maps_t = maps_canvas.unsqueeze(2).expand(-1, -1, T, -1, -1)          
 
-        vec_e = self.vec_proj(vec)                                            # (B,Cvec)
-        vec_t = vec_e[:, :, None, None, None].expand(-1, -1, T, Hc, Wc)      # (B,Cvec,T,Hc,Wc)
+        vec_e = self.vec_proj(vec)                                          
+        vec_t = vec_e[:, :, None, None, None].expand(-1, -1, T, Hc, Wc)     
 
         return torch.cat([maps_t, vec_t], dim=1)
 

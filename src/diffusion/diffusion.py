@@ -22,12 +22,6 @@ class Schedule:
         return len(self.sigmas)
 
     def sample_sigmas(self, steps: int) -> torch.FloatTensor:
-        '''Called during sampling to get a decreasing sigma schedule with a
-        specified number of sampling steps:
-          - Spacing is "trailing" as in Table 2 of https://arxiv.org/abs/2305.08891
-                    - Includes initial sigma and terminates at sigma=0
-            i.e. len(schedule.sample_sigmas(steps)) == steps + 1
-        '''
         if steps <= 0:
                 raise ValueError(f"steps must be > 0, got {steps}")
         indices = list((len(self) * (1 - np.arange(0, steps)/steps))
@@ -54,17 +48,14 @@ class Schedule:
         return sigmas
 
     def sample_batch(self, x0: torch.FloatTensor) -> torch.FloatTensor:
-        '''Called during training to get a batch of randomly sampled sigma values
-        '''
         batchsize = x0.shape[0]
         return self[torch.randint(len(self), (batchsize,))].to(x0)
 
-# Simple log-linear schedule works for training many diffusion models
+
 class ScheduleLogLinear(Schedule):
     def __init__(self, N: int, sigma_min: float=0.02, sigma_max: float=10):
         super().__init__(torch.logspace(math.log10(sigma_min), math.log10(sigma_max), N))
 
-# Training helper functions
 def generate_train_sample(batch, schedule: Schedule):
     if isinstance(batch, (tuple, list)) and len(batch) == 2:
         x0, cond = batch
@@ -82,12 +73,11 @@ def generate_train_sample(batch, schedule: Schedule):
 
 def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
     if per_channel:
-        # mean_c/std_c may be numpy arrays (pickle) or lists; convert robustly
         mean_c_t = torch.as_tensor(mean_c, dtype=torch.float32, device=device)
         std_c_t = torch.as_tensor(std_c, dtype=torch.float32, device=device).clamp_min(1e-6)
 
         def norm(z_raw: torch.Tensor) -> torch.Tensor:
-            view = (1, -1) + (1,) * (z_raw.ndim - 2)  # (1,C,1,1,1)
+            view = (1, -1) + (1,) * (z_raw.ndim - 2)  
             return (z_raw - mean_c_t.view(view)) / std_c_t.view(view)
 
         def unnorm(z_n: torch.Tensor) -> torch.Tensor:
@@ -95,6 +85,7 @@ def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
             return z_n * std_c_t.view(view) + mean_c_t.view(view)
 
         return norm, unnorm, "per_channel"
+
 # Model methods
 def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
@@ -152,7 +143,6 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
                     )
                     printed_debug_shapes = True
 
-                                # per-sample noise loss
                 eps_err2 = (eps_hat - eps).pow(2)
                 if ch_w is not None:
                     if eps_err2.shape[1] != ch_w.numel():
@@ -164,10 +154,10 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
                         -1,
                         *([1] * (eps_err2.ndim - 2)),
                     )
-                mse_eps = eps_err2.flatten(1).mean(dim=1)  # (B,)
+                mse_eps = eps_err2.flatten(1).mean(dim=1) 
                 data_loss = mse_eps.mean()
 
-                # x0 auxiliary loss (OLD BEHAVIOR)
+
                 x0_hat = xt - sigma_b * eps_hat
                 x0_err2 = (x0_hat - x0).pow(2)
                 if ch_w is not None:
@@ -176,7 +166,7 @@ def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=1000
                         -1,
                         *([1] * (x0_err2.ndim - 2)),
                     )
-                mse_x0 = x0_err2.flatten(1).mean(dim=1)  # (B,)
+                mse_x0 = x0_err2.flatten(1).mean(dim=1)  
                 x0_aux = mse_x0.mean()
 
                 # physics (if enabled)
@@ -255,7 +245,6 @@ def edm_heun_sampler(
         sigma = sigmas[i].to(device)
         sigma_next = sigmas[i + 1].to(device)
 
-        # ---- churn (optional stochasticity at high sigma) ----
         gamma = 0.0
         if s_churn > 0.0 and (s_tmin <= float(sigma) <= s_tmax):
             gamma = min(s_churn / (len(sigmas) - 1), math.sqrt(2) - 1.0)
@@ -266,19 +255,16 @@ def edm_heun_sampler(
             eps = torch.randn_like(xt) * s_noise
             xt = xt + (sigma_hat**2 - sigma**2).sqrt() * eps
 
-        # model sigma input must be (B,)
-        sigma_vec = sigma_hat.expand(B)  # (B,)
+        sigma_vec = sigma_hat.expand(B)  
         eps_hat = model.predict_eps(xt, sigma_vec, cond=cond)
 
-        # Euler step in sigma-space: x_{next} = x + (sigma_next - sigma_hat) * eps_hat
         dt = sigma_next - sigma_hat
         x_euler = xt + dt * eps_hat
 
-        # Heun correction (skip if sigma_next==0)
         if float(sigma_next) == 0.0:
             xt = x_euler
         else:
-            sigma_next_vec = sigma_next.expand(B)  # (B,)
+            sigma_next_vec = sigma_next.expand(B)  
             eps_hat_2 = model.predict_eps(x_euler, sigma_next_vec, cond=cond)
             xt = xt + dt * 0.5 * (eps_hat + eps_hat_2)
 

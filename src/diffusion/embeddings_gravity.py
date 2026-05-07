@@ -6,10 +6,6 @@ def get_sigma_embeds(batch_size: int,
                        *,
                        scaling_factor: float = 0.5,
                        log_scale: bool = True) -> torch.Tensor:
-    """
-    Returns a (B, 2) embedding: [sin(s), cos(s)] where s = scaling_factor * (log(sigma) or sigma).
-    Accepts sigma as scalar tensor () or per-sample tensor (B,).
-    """
     if sigma.ndim == 0:
         sigma = sigma.expand(batch_size)
     else:
@@ -19,8 +15,8 @@ def get_sigma_embeds(batch_size: int,
     if log_scale:
         sigma = sigma.log()
 
-    s = sigma[:, None] * scaling_factor  # (B, 1)
-    return torch.cat((s.sin(), s.cos()), dim=1)  # (B, 2)
+    s = sigma[:, None] * scaling_factor 
+    return torch.cat((s.sin(), s.cos()), dim=1)  
 
 class SigmaEmbedderSinCos(nn.Module):
     def __init__(self, hidden_size: int, scaling_factor: float = 0.5, log_scale: bool = True):
@@ -40,5 +36,5 @@ class SigmaEmbedderSinCos(nn.Module):
             sigma,
             scaling_factor=self.scaling_factor,
             log_scale=self.log_scale,
-        )  # (B, 2)
+        )  
         return self.net(emb)

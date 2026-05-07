@@ -191,8 +191,6 @@ def _get_uniform_kept_frame_indices_ns(total_t: int, n_keep: int) -> np.ndarray:
     if n_keep == total_t:
         return np.arange(total_t, dtype=np.int64)
 
-    # NS-only policy: use interior anchors to avoid endpoint splice artifacts
-    # in temporal derivatives used as SR targets.
     raw = np.linspace(0, total_t - 1, num=n_keep + 2)[1:-1]
     idx = np.round(raw).astype(np.int64)
     idx = np.clip(idx, 0, total_t - 1)
@@ -372,7 +370,6 @@ def run_ns_experiment(
                     make_variant_data(seq=seq, variant_name="physdm_fill", removed_idx=removed_idx, kept_idx=kept_idx),
                 ]
 
-                # Paper protocol: evaluate each fitted equation on full GT of the same source sequence.
                 eval_build_error: Exception | None = None
                 X_eval_full_gt = None
                 y_eval_full_gt = None

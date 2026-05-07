@@ -299,9 +299,6 @@ class PotentialSequenceCorrector(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """
-        Returns (B, cond_map_ch, T, H, W)
-        """
         if self.cfg.cond_map_ch <= 0:
             return torch.zeros((B, 0, T, H, W), device=device, dtype=dtype)
 
@@ -348,9 +345,6 @@ class PotentialSequenceCorrector(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """
-        Returns (B, vec_embed_ch, T, H, W)
-        """
         if self.vec_proj is None or self.cfg.cond_vec_dim <= 0:
             return torch.zeros((B, 0, T, H, W), device=device, dtype=dtype)
 

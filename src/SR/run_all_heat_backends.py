@@ -30,7 +30,6 @@ def _parse_backends(text: str) -> list[str]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run all heat-conduction SR backends from one place.")
 
-    # shared heat args
     p.add_argument("--backends", type=str, default="deap,gplearn,pysr")
     p.add_argument("--out-dir", type=str, required=True)
 

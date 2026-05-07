@@ -56,7 +56,6 @@ def infer_vae_arch_from_ckpt(ckpt: dict) -> dict:
     if out_ch is None and "decoder.dec.4.weight" in sd:
         out_ch = int(sd["decoder.dec.4.weight"].shape[0])
     if out_ch is None:
-        # NS VAE variants in this repo use same in/out channel count.
         out_ch = int(in_ch)
 
     base_ch = ckpt.get("base_ch", None)
@@ -211,11 +210,9 @@ def load_field_scaler_from_vae_ckpt(ckpt: dict) -> tuple[FieldScaler, dict]:
                 return ckpt[k]
         return default
 
-    # mode key
     mode = _first_present("field_transform_mode", "flux_transform_mode", "flux_scale_mode", default="asinh")
     mode = str(mode).lower()
 
-    # scale key
     scale = _first_present("field_scale", "field_scales", "flux_scale", default=None)
     if scale is None:
         raise KeyError(
@@ -225,7 +222,6 @@ def load_field_scaler_from_vae_ckpt(ckpt: dict) -> tuple[FieldScaler, dict]:
 
     scale = np.asarray(scale, dtype=np.float32)
     if scale.ndim == 0:
-        # allow scalar, but NS should usually be (3,)
         scale = scale.reshape(1)
 
     eps = float(_first_present("field_scaler_eps", "flux_scaler_eps", default=1e-12))
@@ -288,9 +284,7 @@ def main():
     ap.add_argument("--unet_dropout", type=float, default=0.1)
     args = ap.parse_args()
 
-    # ------------------
     # Data config
-    # ------------------
     H = W = 128
     T = 32
     B = 4096
@@ -370,9 +364,7 @@ def main():
     print(f"[Split] train={len(idx_train)} val={len(idx_val)} test={len(idx_test)}")
     print(f"[Split] path={split_path}")
 
-    # ------------------
     # Load NS VAE + scaler
-    # ------------------
     vae_ckpt_path = args.vae_ckpt
     assert os.path.exists(vae_ckpt_path), f"Missing VAE checkpoint: {vae_ckpt_path}"
     ckpt = torch.load(vae_ckpt_path, map_location="cpu", weights_only=False)
@@ -386,9 +378,7 @@ def main():
         f"eps={scaler_meta['eps']:.1e}"
     )
 
-    # ------------------
     # Device / perf knobs
-    # ------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Using device:", device, "| num gpu:", torch.cuda.device_count())
 
@@ -420,9 +410,7 @@ def main():
     for p in vae.parameters():
         p.requires_grad_(False)
 
-    # ------------------
     # Dataset + loaders
-    # ------------------
     batch_size = int(args.batch_size)
     num_workers = int(args.num_workers)
     print(f"Using batch_size={batch_size} num_workers={num_workers}")
@@ -465,9 +453,7 @@ def main():
         drop_last=False,
     )
 
-    # ------------------
     # Latent norm stats
-    # ------------------
     def _encode_latents(batch):
         x0_uvp_trans, _cond = batch
         x0_uvp_trans = x0_uvp_trans.to(device, non_blocking=True)
@@ -495,10 +481,7 @@ def main():
         f"per-ch std: min={latent_stats.std_min:.6f} p50={latent_stats.std_p50:.6f} max={latent_stats.std_max:.6f}"
     )
 
-    # ------------------
     # UNet in latent space
-    # ------------------
-    # Derive latent spatial size from packed input dimensions.
     H_actual = raw_x.shape[-2]
     W_actual = raw_x.shape[-1]
     if H_actual != W_actual:
@@ -506,7 +489,6 @@ def main():
             f"Packed face tensor must be square for UNet; "
             f"got spatial shape {H_actual} x {W_actual}"
         )
-    # VAE has num_downsamples=2, so latent is 1/4 of input.
     H_lat = H_actual // 4
     W_lat = W_actual // 4
     
@@ -527,9 +509,7 @@ def main():
         res //= 2
         pyramid.append(res)
 
-    # for H_lat=40 -> [40, 20, 10, 5]
     attn_resolutions = [r for r in pyramid if r <= 20]
-    # likely [20, 10, 5]
 
     # NS conditioning dims are inferred from the dataset probe.
     unet = Unet(
@@ -606,9 +586,7 @@ def main():
             return torch.sinh(x_trans) * denom
         raise ValueError(f"Unknown NS scaler mode: {inv_mode}")
 
-    # ------------------
     # Training setup
-    # ------------------
     accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=2)
 
     physics_fn = None
@@ -729,11 +707,9 @@ def main():
     finally:
         writer.close()
 
-    # Save DM ckpt with field-specific metadata
     os.makedirs("checkpoints", exist_ok=True)
     ckpt_out = f"checkpoints/unet3d_ns_lat{latent_dim}_{run_id}.pt"
 
-    # Build checkpoint dict with common fields
     ckpt_dict = {
         "state_dict": model.state_dict(),
         "edm": {"input_dims": tuple(model.input_dims)},

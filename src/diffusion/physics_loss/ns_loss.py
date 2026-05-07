@@ -1,5 +1,3 @@
-"""Loss and feature utilities for NS field-corrector training."""
-
 from __future__ import annotations
 
 import torch

@@ -237,7 +237,7 @@ def build_dm(dm_ckpt_path: str, device: torch.device):
         )
 
     T = int(dm_ckpt["T"])
-    input_dims = tuple(dm_ckpt["edm"]["input_dims"])   # (latent_dim, T, H_lat, W_lat)
+    input_dims = tuple(dm_ckpt["edm"]["input_dims"]) 
     latent_dim = int(input_dims[0])
     latent_hw = int(input_dims[2])
     cond_map_channels, cond_vec_dim = infer_ns_cond_dims_from_ckpt(dm_ckpt)
@@ -321,18 +321,18 @@ def packed_uv_faces_p_bcthw_to_native_canvas(
             f"Packed canvas too small: got {(Hp, Wp)}, need at least {(H + 1, W + 1)}"
         )
 
-    xt = x_bcthw.permute(0, 2, 1, 3, 4).contiguous()  # (B,T,3,Hp,Wp)
+    xt = x_bcthw.permute(0, 2, 1, 3, 4).contiguous()
 
-    u_faces = xt[:, :, 0, :H, :W + 1]      # (B,T,H,W+1)
-    v_faces = xt[:, :, 1, :H + 1, :W]      # (B,T,H+1,W)
-    p_center = xt[:, :, 2, :H, :W]         # (B,T,H,W)
+    u_faces = xt[:, :, 0, :H, :W + 1]     
+    v_faces = xt[:, :, 1, :H + 1, :W]     
+    p_center = xt[:, :, 2, :H, :W]        
 
     out = torch.zeros((B, T, 3, H + 1, W + 1), dtype=x_bcthw.dtype, device=x_bcthw.device)
     out[:, :, 0, :H, :W + 1] = u_faces
     out[:, :, 1, :H + 1, :W] = v_faces
     out[:, :, 2, :H, :W] = p_center
 
-    return out.permute(0, 2, 1, 3, 4).contiguous()    # (B,3,T,H+1,W+1)
+    return out.permute(0, 2, 1, 3, 4).contiguous()
 
 
 def main():
@@ -514,7 +514,7 @@ def main():
     )
 
     cursor = 0
-    latent_input_dims = tuple(dm_ckpt["edm"]["input_dims"])  # (latent_dim,T,H_lat,W_lat)
+    latent_input_dims = tuple(dm_ckpt["edm"]["input_dims"])
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(dl):
@@ -533,7 +533,7 @@ def main():
                 cond=cond,
             )
             z_gen_raw = latent_unnorm(z_gen)
-            x_pred_trans = vae.decoder(z_gen_raw).float()  # (B,3,T,Hp,Wp)
+            x_pred_trans = vae.decoder(z_gen_raw).float()
 
             x_pred_phys_packed = inverse_field_transform_torch(
                 x_pred_trans,

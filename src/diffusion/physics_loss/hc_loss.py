@@ -6,10 +6,6 @@ from typing import Callable
 import torch
 
 
-# -----------------------------------------------------------------------------
-# Config
-# -----------------------------------------------------------------------------
-
 @dataclass
 class HeatConductionLossConfig:
     flux_scale: float
@@ -25,15 +21,11 @@ class HeatConductionLossConfig:
     w_bc: float = 1e-2
     w_smooth: float = 0.0
 
-    # new: train on the same loop you evaluate
     w_t_recon: float = 0.0
     w_fourier_recon: float = 0.0
     recon_bc: str = "neumann"
 
 
-# -----------------------------------------------------------------------------
-# Small helpers
-# -----------------------------------------------------------------------------
 
 def _inverse_flux_transform(
     flux_trans: torch.Tensor,
@@ -56,7 +48,7 @@ def _inverse_flux_transform(
 def _get_temperature(raw_T: torch.Tensor) -> torch.Tensor:
     """
     Accept either:
-      raw_T: (B,1,T,H,W)  <- current dataloader output
+      raw_T: (B,1,T,H,W)
       raw_T: (B,T,1,H,W)
     Returns:
       T: (B,T,H,W)
@@ -92,15 +84,11 @@ def _get_k_physical(cond: dict) -> torch.Tensor:
     if k.shape[1] == 1:
         return k[:, 0]
 
-    # tolerate (B,H,W,?) is not supported
     raise ValueError(f"cond['orig_k'] must have channel dim = 1, got {tuple(k.shape)}")
 
 
 def _get_blob_norm(cond: dict) -> torch.Tensor:
     """
-    Prefer explicit cond['blob_norm'] if present.
-    Otherwise use the last conditioning map, which in your current pipeline is blob_norm.
-    Fallback: normalize cond['blob'] if needed.
     Returns:
       blob_norm: (B,H,W), sums to ~1 per sample
     """
@@ -116,7 +104,6 @@ def _get_blob_norm(cond: dict) -> torch.Tensor:
             raise ValueError(f"cond['maps'] must be (B,C,H,W), got {tuple(maps.shape)}")
         if maps.shape[1] < 1:
             raise ValueError("cond['maps'] has no channels")
-        # In your build_cond_from_params(), the last map is blob_norm.
         return maps[:, -1]
 
     if "blob" in cond:
@@ -152,8 +139,7 @@ def _get_source_power(cond: dict) -> torch.Tensor:
 def _get_time_amplitudes(cond: dict, B: int, T: int, device, dtype) -> torch.Tensor:
     """
     Optional source time profile.
-    If unavailable, defaults to constant 1.0 over time, which matches your
-    current generator setup:
+    If unavailable, defaults to constant 1.0 over time:
         params['source_time_mode'] = 'constant'
         params['source_continuous'] = True
     """
@@ -196,9 +182,6 @@ def _harmonic_mean(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-12) -> torc
 
 
 def _smoothness_loss(x: torch.Tensor) -> torch.Tensor:
-    """
-    x: (B,C,T,H,W)
-    """
     d_t = x[:, :, 1:] - x[:, :, :-1] if x.shape[2] > 1 else x.new_zeros(())
     d_h = x[:, :, :, 1:, :] - x[:, :, :, :-1, :]
     d_w = x[:, :, :, :, 1:] - x[:, :, :, :, :-1]
@@ -210,10 +193,7 @@ def _smoothness_loss(x: torch.Tensor) -> torch.Tensor:
     return loss
 
 
-# -----------------------------------------------------------------------------
 # Solver-consistent targets
-# -----------------------------------------------------------------------------
-
 def _solver_face_flux_targets_from_T(
     T_prev: torch.Tensor,   # (B,Tm1,H,W)
     k_cc: torch.Tensor,     # (B,H,W)
@@ -221,15 +201,6 @@ def _solver_face_flux_targets_from_T(
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Build exact solver-consistent face-flux targets from saved temperature and k.
-
-    IMPORTANT ALIGNMENT:
-      In your generator, saved flux[t] is computed from the state BEFORE saved T[t].
-      Therefore:
-        flux[:, 1:] aligns with T[:, :-1]
-
-    So if T_prev = T[:, :-1], the returned targets align with predicted flux[:, 1:].
-
     Returns interior faces only:
       qx_p_tgt, qx_m_tgt, qy_p_tgt, qy_m_tgt : (B,Tm1,H-2,W-2)
     """
@@ -280,12 +251,6 @@ def _faces_from_cell_center(
     qx_cc: torch.Tensor,    # (B,T,H,W)
     qy_cc: torch.Tensor,    # (B,T,H,W)
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Approximate face fluxes from cell-centered fluxes by neighbor averaging.
-    This is only a fallback for 2-channel flux models.
-    Returns interior-only faces:
-      (B,T,H-2,W-2)
-    """
     qx_c = qx_cc[:, :, 1:-1, 1:-1]
     qx_r = qx_cc[:, :, 1:-1, 2:]
     qx_l = qx_cc[:, :, 1:-1, :-2]
@@ -302,28 +267,17 @@ def _faces_from_cell_center(
     return qx_p, qx_m, qy_p, qy_m
 
 def _estimate_initial_temperature_from_first_flux(
-    T1: torch.Tensor,       # (B,H,W) = first saved temperature, i.e. after flux[0] update
-    qx_p0: torch.Tensor,    # (B,H,W)
-    qx_m0: torch.Tensor,    # (B,H,W)
-    qy_p0: torch.Tensor,    # (B,H,W)
-    qy_m0: torch.Tensor,    # (B,H,W)
-    source0: torch.Tensor,  # (B,H,W)
+    T1: torch.Tensor,       
+    qx_p0: torch.Tensor,    
+    qx_m0: torch.Tensor,    
+    qy_p0: torch.Tensor,    
+    qy_m0: torch.Tensor,    
+    source0: torch.Tensor,  
     *,
     dt: float,
     dx: float,
     bc: str = "neumann",
 ) -> torch.Tensor:
-    """
-    Estimate the pre-step temperature T0 from the first saved temperature T1:
-
-        T1 = T0 + dt * (div_q0 + source0)
-
-    so
-
-        T0 = T1 - dt * (div_q0 + source0)
-
-    This is exact for your solver when save_every == 1.
-    """
     Iy = slice(1, -1)
     Ix = slice(1, -1)
 
@@ -357,12 +311,6 @@ def _reconstruct_temperature_from_face_fluxes(
     dx: float,
     bc: str = "neumann",
 ) -> torch.Tensor:
-    """
-    Differentiable version of reconstruct_from_flux_faces().
-
-    Returns:
-      T_recon: (B,T,H,W)
-    """
     B, T_steps, H, W = qx_p.shape
     Iy = slice(1, -1)
     Ix = slice(1, -1)
@@ -392,9 +340,6 @@ def _reconstruct_temperature_from_face_fluxes(
         T_prev = T_new
 
     return torch.stack(T_out, dim=1)  # (B,T,H,W)
-# -----------------------------------------------------------------------------
-# Boundary losses
-# -----------------------------------------------------------------------------
 
 def _boundary_loss_faces(
     qx_p: torch.Tensor,     # (B,T,H,W)
@@ -403,12 +348,7 @@ def _boundary_loss_faces(
     qy_m: torch.Tensor,     # (B,T,H,W)
 ) -> torch.Tensor:
     """
-    Insulated boundary in your solver means zero normal flux at the outer boundary.
-    For face fluxes, the normal components are:
-      left   -> qx_m[..., :, 0]
-      right  -> qx_p[..., :, -1]
-      top    -> qy_m[..., 0, :]
-      bottom -> qy_p[..., -1, :]
+    Insulated boundary at the outer boundary.
     """
     return (
         qx_m[:, :, :, 0].pow(2).mean()
@@ -422,9 +362,6 @@ def _boundary_loss_cell_center(
     qx_cc: torch.Tensor,    # (B,T,H,W)
     qy_cc: torch.Tensor,    # (B,T,H,W)
 ) -> torch.Tensor:
-    """
-    Fallback BC loss for 2-channel cell-centered flux predictions.
-    """
     return (
         qx_cc[:, :, :, 0].pow(2).mean()
         + qx_cc[:, :, :, -1].pow(2).mean()
@@ -432,10 +369,6 @@ def _boundary_loss_cell_center(
         + qy_cc[:, :, -1, :].pow(2).mean()
     )
 
-
-# -----------------------------------------------------------------------------
-# Main factory
-# -----------------------------------------------------------------------------
 
 def make_hc_physics_loss(
     flux_scale: float,
@@ -480,13 +413,6 @@ def make_hc_physics_loss(
     raw_T:
       (B,1,T,H,W) or (B,T,1,H,W)
 
-    Notes
-    -----
-    - The PDE-in-time term is only exact when save_every == 1.
-      If save_every > 1, this function disables the PDE term automatically.
-    - With 4-channel face fluxes, the PDE and Fourier terms are solver-consistent.
-    - With 2-channel cell-centered fluxes, the PDE term uses an approximate
-      face reconstruction by neighbor averaging.
     """
     cfg = HeatConductionLossConfig(
         flux_scale=flux_scale,
@@ -523,27 +449,25 @@ def make_hc_physics_loss(
 
         B, C, T_steps, H, W = flux_phys.shape
 
-        T = _get_temperature(raw_T).to(device=flux_phys.device, dtype=flux_phys.dtype)  # (B,T,H,W)
+        T = _get_temperature(raw_T).to(device=flux_phys.device, dtype=flux_phys.dtype) 
         if T.shape != (B, T_steps, H, W):
             raise ValueError(
                 f"Temperature shape mismatch: flux has {(B, T_steps, H, W)} "
                 f"but raw_T gives {tuple(T.shape)}"
             )
 
-        k_cc = _get_k_physical(cond).to(device=flux_phys.device, dtype=flux_phys.dtype)  # (B,H,W)
+        k_cc = _get_k_physical(cond).to(device=flux_phys.device, dtype=flux_phys.dtype)  
         if k_cc.shape != (B, H, W):
             raise ValueError(f"k shape mismatch: expected {(B, H, W)}, got {tuple(k_cc.shape)}")
 
-        source = _build_source(cond, T_steps=T_steps, device=flux_phys.device, dtype=flux_phys.dtype)  # (B,T,H,W)
+        source = _build_source(cond, T_steps=T_steps, device=flux_phys.device, dtype=flux_phys.dtype)  
 
         loss = flux_phys.sum() * 0.0
 
         if cfg.w_smooth > 0:
             loss = loss + float(cfg.w_smooth) * _smoothness_loss(flux_phys)
 
-        # ------------------------------------------------------------------
         # Preferred mode: 4 face-flux channels
-        # ------------------------------------------------------------------
         if C >= 4:
             qx_p = flux_phys[:, 0]   # (B,T,H,W)
             qx_m = flux_phys[:, 1]
@@ -554,7 +478,6 @@ def make_hc_physics_loss(
                 loss = loss + float(cfg.w_bc) * _boundary_loss_faces(qx_p, qx_m, qy_p, qy_m)
 
             if T_steps >= 2:
-                # Align predicted flux[:,1:] with T[:, :-1]
                 qx_p_pred = qx_p[:, 1:, 1:-1, 1:-1]
                 qx_m_pred = qx_m[:, 1:, 1:-1, 1:-1]
                 qy_p_pred = qy_p[:, 1:, 1:-1, 1:-1]
@@ -575,22 +498,17 @@ def make_hc_physics_loss(
                     ) / 4.0
                     loss = loss + float(cfg.w_fourier) * loss_fourier
 
-                # PDE term is only exact if saved every single solver step.
                 if cfg.w_pde > 0 and int(cfg.save_every) == 1:
-                    dTdt = (T[:, 1:] - T[:, :-1]) / float(cfg.dt_saved)      # (B,T-1,H,W)
+                    dTdt = (T[:, 1:] - T[:, :-1]) / float(cfg.dt_saved)      
                     div_q = _div_from_faces(
                         qx_p_pred, qx_m_pred, qy_p_pred, qy_m_pred, dx=cfg.dx
-                    )                                                        # (B,T-1,H-2,W-2)
+                    )                                                        
 
                     rhs = div_q + source[:, 1:, 1:-1, 1:-1]
                     loss_pde = (dTdt[:, :, 1:-1, 1:-1] - rhs).pow(2).mean()
                     loss = loss + float(cfg.w_pde) * loss_pde
-                        # --------------------------------------------------------------
-            # New: reconstruct T from predicted flux and train on that loop.
-            # Exact only when save_every == 1.
-            # --------------------------------------------------------------
+
             if (cfg.w_t_recon > 0 or cfg.w_fourier_recon > 0) and int(cfg.save_every) == 1:
-                # Estimate initial temperature from first saved T and first predicted flux
                 T0_est = _estimate_initial_temperature_from_first_flux(
                     T1=T[:, 0],
                     qx_p0=qx_p[:, 0],
@@ -603,7 +521,6 @@ def make_hc_physics_loss(
                     bc=cfg.recon_bc,
                 )
 
-                # Reconstruct the whole saved temperature trajectory from predicted flux
                 T_recon = _reconstruct_temperature_from_face_fluxes(
                     qx_p=qx_p,
                     qx_m=qx_m,
@@ -614,14 +531,12 @@ def make_hc_physics_loss(
                     dt=cfg.dt_saved,
                     dx=cfg.dx,
                     bc=cfg.recon_bc,
-                )  # (B,T,H,W)
+                )
 
-                # t=0 is trivial by construction, so supervise from t>=1
                 if cfg.w_t_recon > 0 and T_steps > 1:
                     loss_t_recon = (T_recon[:, 1:] - T[:, 1:]).pow(2).mean()
                     loss = loss + float(cfg.w_t_recon) * loss_t_recon
 
-                # Fourier consistency using reconstructed temperature, not GT temperature
                 if cfg.w_fourier_recon > 0 and T_steps > 1:
                     qx_p_rec_tgt, qx_m_rec_tgt, qy_p_rec_tgt, qy_m_rec_tgt = _solver_face_flux_targets_from_T(
                         T_prev=T_recon[:, :-1],
@@ -639,9 +554,8 @@ def make_hc_physics_loss(
                     loss = loss + float(cfg.w_fourier_recon) * loss_fourier_recon
             return loss
 
-        # ------------------------------------------------------------------
+
         # Fallback mode: 2 cell-centered flux channels
-        # ------------------------------------------------------------------
         if C >= 2:
             qx_cc = flux_phys[:, 0]   # (B,T,H,W)
             qy_cc = flux_phys[:, 1]
@@ -650,7 +564,6 @@ def make_hc_physics_loss(
                 loss = loss + float(cfg.w_bc) * _boundary_loss_cell_center(qx_cc, qy_cc)
 
             if T_steps >= 2:
-                # Compare predicted q_cc[:,1:] to solver-consistent target from T[:, :-1]
                 qx_p_tgt, qx_m_tgt, qy_p_tgt, qy_m_tgt = _solver_face_flux_targets_from_T(
                     T_prev=T[:, :-1],
                     k_cc=k_cc,

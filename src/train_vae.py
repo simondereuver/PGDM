@@ -1,21 +1,3 @@
-"""
-src/train_vae.py (FULL FILE)
-
-Updated to work with:
-- src/data/hc_dataloader.py (new API: VAEDataset + load_or_generate_heat_flux)
-- src/data/scaling.py (FluxScaler(mode, scale), supports "asinh" and "linear"/"std")
-
-Key fixes:
-1) Separate "how to estimate scale" from "how to transform":
-   - SCALE_EST_MODE: "std" | "p99"
-   - FLUX_TRANSFORM_MODE: "asinh" | "linear" | "std"
-
-2) Stats printing supports asinh correctly (reports transformed-space distribution).
-3) Demo reconstruction in physical units uses scaler.inverse_np (critical for asinh).
-4) Uses Subset indices to avoid copying huge raw_flux arrays.
-5) Windows-safe: num_workers=0 by default on Windows.
-"""
-
 import os
 import numpy as np
 import torch
@@ -32,7 +14,6 @@ from src.diffusion.VAE import VAE3D, vae_loss
 
 from src.scripts.post_scaler_stats import sample_post_scaler_stats
 
-# Performance knobs
 torch.backends.cudnn.benchmark = True
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -67,7 +48,7 @@ def sample_flux_stats(
     scale: float = 1.0,
     sample_n: int = 2_000_000,
     seed: int = 0,
-    clip: float | None = None,  # diagnostics in transformed space
+    clip: float | None = None,
 ):
     """
     Sample-based robust stats for HUGE arrays.
@@ -132,12 +113,8 @@ def sample_flux_stats_transformed(
     scaler: FluxScaler,
     sample_n: int = 2_000_000,
     seed: int = 0,
-    clip: float | None = None,  # diagnostic only
+    clip: float | None = None,
 ):
-    """
-    Sample-based robust stats in the *exact* space produced by scaler.forward_np().
-    x: (B,T,2,H,W) float32
-    """
     assert x.ndim == 5, f"expected (B,T,2,H,W), got {x.shape}"
     B, T, C, H, W = x.shape
     rng = np.random.default_rng(seed)
@@ -155,9 +132,8 @@ def sample_flux_stats_transformed(
     t = tmp % T
     b = tmp // T
 
-    sample = x[b, t, c, h, w].astype(np.float64)  # physical units sample
+    sample = x[b, t, c, h, w].astype(np.float64)  
 
-    # Apply the *exact* transform to the sample (no giant allocations)
     s = float(scaler.scale)
     eps = float(getattr(scaler, "eps", 1e-12))
     denom = s + eps
@@ -211,9 +187,7 @@ def make_loader_from_indices(
 
 
 def main():
-    # -------------------
     # Config
-    # -------------------
     H = W = 128
     T = 32
     B = 4096
@@ -227,7 +201,7 @@ def main():
     FLUX_TRANSFORM_MODE = "asinh"   # "asinh" | "linear" | "std"
 
     SAMPLE_STATS_N = 2_000_000
-    SAMPLE_STATS_CLIP_DIAG = 10.0   # only diagnostics in transformed space (no clipping in dataset)
+    SAMPLE_STATS_CLIP_DIAG = 10.0   # only diagnostics in transformed
 
     # Training
     batch_size = 64
@@ -236,22 +210,17 @@ def main():
     beta = 1e-4
     lr = 1e-4
 
-    # -------------------
     # Load / generate data
-    # -------------------
     raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, save_every=128, include_T=True)
 
     assert raw_flux.shape == (B, T, 4, H, W), f"unexpected raw_flux shape: {raw_flux.shape}"
     assert raw_flux.dtype == np.float32, f"expected float32, got {raw_flux.dtype}"
 
-    # -------------------
     # Scaling config (global)
-    # -------------------
     flux_scale = compute_flux_scale(raw_flux, mode=SCALE_EST_MODE)
     scaler = FluxScaler(mode=FLUX_TRANSFORM_MODE, scale=flux_scale)
 
 
-    # What the VAE will actually see (post-scaler) — no big allocations
     sample_post_scaler_stats(
         raw_flux,
         scaler,
@@ -261,7 +230,6 @@ def main():
         clip_diag=10.0,
     )
 
-    # Optional: physical-units baseline (identity transform)
     identity = FluxScaler(mode="linear", scale=1.0)
     sample_post_scaler_stats(
         raw_flux,
@@ -273,18 +241,15 @@ def main():
     )
 
 
-    # raw stats in physical units (identity scaler)
     print("\n=== Data stats from flux scaler ===")
     identity = FluxScaler(mode="linear", scale=1.0)
     sample_flux_stats_transformed("raw_flux (physical units)", raw_flux, scaler=identity, seed=0)
 
-    # stats in the exact space your VAE sees
     sample_flux_stats_transformed("flux_transformed (what VAE sees)", raw_flux, scaler=scaler, seed=1, clip=10.0)
 
     print("\n=== Flux scaling ===")
     print(f"scale_est={SCALE_EST_MODE}  transform_mode={FLUX_TRANSFORM_MODE}  flux_scale={flux_scale:.6g}")
 
-    # Diagnostics: raw vs what VAE sees (transformed space)
     sample_flux_stats(
         "raw_flux (physical units)",
         raw_flux,
@@ -304,9 +269,7 @@ def main():
         clip=SAMPLE_STATS_CLIP_DIAG,
     )
 
-    # -------------------
     # Deterministic split (indices only, no copying)
-    # -------------------
     rng = np.random.default_rng(SPLIT_SEED)
     perm = rng.permutation(B)
     n_train = int(B * TRAIN_FRAC)
@@ -320,9 +283,7 @@ def main():
     print("\n=== Split ===")
     print(f"train={len(idx_train)} val={len(idx_val)} test={len(idx_test)}")
 
-    # -------------------
     # Dataset / DataLoader
-    # -------------------
     base_ds = VAEDataset(raw_flux=raw_flux, scaler=scaler, T=T, H=H, W=W)
 
     train_ds, train_dl = make_loader_from_indices(
@@ -350,9 +311,7 @@ def main():
         drop_last=False,
     )
 
-    # -------------------
     # Model / optimizer
-    # -------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vae = VAE3D(latent_dim=64, in_ch=4, out_ch=4, base_ch=32, num_downsamples=2).to(device)
     optimizer = torch.optim.AdamW(vae.parameters(), lr=lr)
@@ -360,9 +319,7 @@ def main():
     use_cuda_amp = (device.type == "cuda")
     grad_scaler = GradScaler("cuda", enabled=use_cuda_amp)
 
-    # -------------------
     # Logging / checkpoints
-    # -------------------
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = os.path.join("runs", "vae", run_id)
     ckpt_dir = os.path.join("checkpoints", "vae", run_id)
@@ -381,9 +338,7 @@ def main():
         ),
     )
 
-    # -------------------
     # Train / Val / Test
-    # -------------------
     try:
         for epoch in range(1, epochs + 1):
             vae.train()
@@ -426,7 +381,7 @@ def main():
             avg_train = epoch_loss / max(1, len(train_dl))
             writer.add_scalar("train/epoch_loss", avg_train, epoch)
 
-            # ---- Validation ----
+            # Validation 
             vae.eval()
             with torch.no_grad():
                 val_loss_sum = 0.0
@@ -462,7 +417,7 @@ def main():
                 else:
                     print(f"Epoch {epoch}: train_loss={avg_train:.6f} | val skipped")
 
-        # ---- Final test ----
+        # Final test
         vae.eval()
         with torch.no_grad():
             test_loss_sum = 0.0
@@ -526,9 +481,7 @@ def main():
     finally:
         writer.close()
 
-    # -------------------
     # Demo: recon in physical units (1 sample)
-    # -------------------
     vae.eval()
     with torch.no_grad():
         demo_idx = int(idx_test[0]) if len(idx_test) > 0 else 0
