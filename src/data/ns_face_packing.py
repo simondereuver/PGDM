@@ -43,9 +43,9 @@ def resolve_face_canvas_hw(
     return base_h, base_w
 
 def pack_uv_faces_and_pressure(
-    u_faces_obs: np.ndarray,   # (T,H,W+1)
-    v_faces_obs: np.ndarray,   # (T,H+1,W)
-    p_obs: np.ndarray,         # (T,H,W)
+    u_faces_obs: np.ndarray,
+    v_faces_obs: np.ndarray,
+    p_obs: np.ndarray,
     *,
     pad_to_hw: tuple[int, int] | None = None,
     pad_multiple: int | None = None,
@@ -257,6 +257,50 @@ def pack_face_masks_to_canvas(
     out[1, 0 : H + 1, 0:W] = np.asarray(v_mask, dtype=dtype)
     return out
 
+def pack_uv_faces_p_valid_mask_from_obstacle_mask(
+    obstacle_mask: np.ndarray,
+    *,
+    pad_to_hw: tuple[int, int] | None = None,
+    pad_multiple: int | None = None,
+    dtype=np.float32,
+) -> np.ndarray:
+    """
+    Returns packed valid mask of shape (3,Hp,Wp):
+      ch0 = u_face valid only on fluid u-faces
+      ch1 = v_face valid only on fluid v-faces
+      ch2 = p_center valid only on fluid center cells
+    """
+    if obstacle_mask.ndim != 2:
+        raise ValueError(f"obstacle_mask must be (H,W), got {obstacle_mask.shape}")
+
+    H, W = obstacle_mask.shape
+    obstacle_mask = obstacle_mask.astype(bool)
+
+    solid_u, solid_v = center_obstacle_mask_to_face_solid_masks(obstacle_mask)
+    fluid_u = (~solid_u).astype(dtype)
+    fluid_v = (~solid_v).astype(dtype)
+    fluid_p = (~obstacle_mask).astype(dtype)
+
+    need_h = H + 1
+    need_w = W + 1
+
+    if pad_to_hw is not None:
+        Hp_canvas = max(int(pad_to_hw[0]), need_h)
+        Wp_canvas = max(int(pad_to_hw[1]), need_w)
+    else:
+        Hp_canvas = need_h
+        Wp_canvas = need_w
+
+    if pad_multiple is not None:
+        m = int(pad_multiple)
+        Hp_canvas = ((Hp_canvas + m - 1) // m) * m
+        Wp_canvas = ((Wp_canvas + m - 1) // m) * m
+
+    valid = np.zeros((3, Hp_canvas, Wp_canvas), dtype=dtype)
+    valid[0, :H,   :W + 1] = fluid_u
+    valid[1, :H+1, :W    ] = fluid_v
+    valid[2, :H,   :W    ] = fluid_p
+    return valid
 
 if __name__ == "__main__":
     H, W, T = 5, 7, 3
@@ -286,48 +330,3 @@ if __name__ == "__main__":
     print("valid mask sums: OK", int(m0.sum()), int(m1.sum()))
 
     print("ns_face_packing sanity checks passed")
-
-def pack_uv_faces_p_valid_mask_from_obstacle_mask(
-    obstacle_mask: np.ndarray,
-    *,
-    pad_to_hw: tuple[int, int] | None = None,
-    pad_multiple: int | None = None,
-    dtype=np.float32,
-) -> np.ndarray:
-    """
-    Returns packed valid mask of shape (3,Hp,Wp):
-      ch0 = u_face valid only on fluid u-faces
-      ch1 = v_face valid only on fluid v-faces
-      ch2 = p_center valid only on fluid center cells
-    """
-    if obstacle_mask.ndim != 2:
-        raise ValueError(f"obstacle_mask must be (H,W), got {obstacle_mask.shape}")
-
-    H, W = obstacle_mask.shape
-    obstacle_mask = obstacle_mask.astype(bool)
-
-    solid_u, solid_v = center_obstacle_mask_to_face_solid_masks(obstacle_mask)
-    fluid_u = (~solid_u).astype(dtype)         # (H, W+1)
-    fluid_v = (~solid_v).astype(dtype)         # (H+1, W)
-    fluid_p = (~obstacle_mask).astype(dtype)   # (H, W)
-
-    need_h = H + 1
-    need_w = W + 1
-
-    if pad_to_hw is not None:
-        Hp_canvas = max(int(pad_to_hw[0]), need_h)
-        Wp_canvas = max(int(pad_to_hw[1]), need_w)
-    else:
-        Hp_canvas = need_h
-        Wp_canvas = need_w
-
-    if pad_multiple is not None:
-        m = int(pad_multiple)
-        Hp_canvas = ((Hp_canvas + m - 1) // m) * m
-        Wp_canvas = ((Wp_canvas + m - 1) // m) * m
-
-    valid = np.zeros((3, Hp_canvas, Wp_canvas), dtype=dtype)
-    valid[0, :H,   :W + 1] = fluid_u
-    valid[1, :H+1, :W    ] = fluid_v
-    valid[2, :H,   :W    ] = fluid_p
-    return valid

@@ -10,8 +10,6 @@ from src.equations.gravity_newton.solver_gravity import simulate_single_mass_pot
 
 G_DEFAULT = 1.0
 
-# Wider ranges again now that you're no longer relying on tiny masses
-# to suppress outliers.
 MASS_MIN_ALLOWED = 20.0
 MASS_MAX_ALLOWED = 80.0
 
@@ -251,15 +249,15 @@ def generate_new_gravity_newton_data(
         acc_list.append(accelerations.astype(np.float32))
         params_list.append(params)
 
-    final_data = np.stack(data_list, axis=0)  # (B,T,1,Ny,Nx)
+    final_data = np.stack(data_list, axis=0)
 
     outs: list[Any] = [final_data]
     if return_positions:
-        outs.append(np.stack(pos_list, axis=0).astype(np.float32))       # (B,T,2)
+        outs.append(np.stack(pos_list, axis=0).astype(np.float32))
     if return_velocities:
-        outs.append(np.stack(vel_list, axis=0).astype(np.float32))       # (B,T,2)
+        outs.append(np.stack(vel_list, axis=0).astype(np.float32))
     if return_accelerations:
-        outs.append(np.stack(acc_list, axis=0).astype(np.float32))       # (B,T,2)
+        outs.append(np.stack(acc_list, axis=0).astype(np.float32))
     if return_params:
         outs.append(params_list)
 

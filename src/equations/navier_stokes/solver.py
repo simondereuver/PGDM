@@ -14,7 +14,7 @@ from scipy.ndimage import distance_transform_edt
 from .params import NSParamsMAC
 from .obstacles import obstacle_factory
 
-######### Grid + obstacle ########
+#Grid and obstacle
 
 def make_grid(params: NSParamsMAC) -> Tuple[np.ndarray, np.ndarray, float, float]:
     dx = params.lx / params.nx
@@ -41,11 +41,8 @@ def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     """
     mask = mask.astype(bool)
 
-    # distance_transform_edt computes distance to the nearest zero
-    # For fluid (~mask): distance to nearest solid cell (where ~mask == 0)
     dist_out = distance_transform_edt(~mask, sampling=(dy, dx)).astype(np.float64)
 
-    # For solid (mask): distance to nearest fluid cell (where mask == 0)
     dist_in = distance_transform_edt(mask, sampling=(dy, dx)).astype(np.float64)
 
     sdf = dist_out
@@ -53,8 +50,7 @@ def sdf_from_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
     return sdf
 
 
-######## MAC operators ########
-
+#MAC operators
 def faces_to_centers(u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     uc = 0.5 * (u[:, :-1] + u[:, 1:])
     vc = 0.5 * (v[:-1, :] + v[1:, :])
@@ -141,8 +137,6 @@ def laplace_v(v: np.ndarray, dx: float, dy: float) -> np.ndarray:
     out[:, -1] = out[:, -2]
     return out
 
-
-######## Semi-Lagrangian advection ########
 
 def sample_bilinear_center(qc: np.ndarray, x: np.ndarray, y: np.ndarray, dx: float, dy: float) -> np.ndarray:
     ny, nx = qc.shape
@@ -281,8 +275,6 @@ def poisson_matrix_init(
     mask_c: np.ndarray,
 ) -> sp.csr_matrix:
     """
-    Build A ≈ (-∇²) on centers with mixed domain BCs and solid obstacle masking.
-
     Domain BCs:
       - Neumann on x=0, y=0, y=Ly
       - Dirichlet phi=0 on x=L (outflow)
@@ -476,7 +468,7 @@ def simulation_step(
     A: sp.csr_matrix,
     A_factor: Optional[object],
     mask_c: np.ndarray,
-    external_force: Optional[np.ndarray] = None,  # (ny,nx,2) at centers
+    external_force: Optional[np.ndarray] = None,
     *,
     return_diag: bool = False,
 ):
@@ -496,7 +488,7 @@ def simulation_step(
     apply_inflow_and_wall_bcs(u_adv, v_adv, params, yc)
     enforce_obstacle_faces(u_adv, v_adv, mask_c)
 
-    # Diffusion (explicit)
+    # Diffusion
     nu = params.mu / params.rho
     u_diff = nu * laplace_u(u_adv, dx, dy)
     v_diff = nu * laplace_v(v_adv, dx, dy)
@@ -520,7 +512,6 @@ def simulation_step(
     u_star = u_adv + params.dt * (u_diff + fx_u)
     v_star = v_adv + params.dt * (v_diff + fy_v)
 
-    # Projection
     proj_out = project_velocity(
         u_star,
         v_star,
@@ -595,16 +586,13 @@ def run_simulation(
 
     proj_idx = 0
     
-    # Saved center observation fields
     Uc = np.zeros((n_save, ny, nx, 2), dtype=np.float32)
     Pc = np.zeros((n_save, ny, nx), dtype=np.float32)
     Div = np.zeros((n_save, ny, nx), dtype=np.float32) if params.save_div else None
 
-    # Saved face fields for exact replay / diagnostics
     U_faces = np.zeros((n_save, ny, nx + 1), dtype=np.float32)
     V_faces = np.zeros((n_save, ny + 1, nx), dtype=np.float32)
 
-    # Initial projection
     apply_inflow_and_wall_bcs(u, v, params, yc)
     enforce_obstacle_faces(u, v, mask_c)
     u, v, p, diag = project_velocity(
@@ -621,7 +609,6 @@ def run_simulation(
     diag_saved_frame_index[proj_idx] = 0
     proj_idx += 1
 
-    # Optional warmup (no forcing)
     for _ in range(int(params.warmup_steps)):
         u, v, p, diag = simulation_step(
             u, v, p,
@@ -640,7 +627,6 @@ def run_simulation(
 
     expected_force_shape = (T_force, ny, nx, 2)
 
-    # Active observation pipeline is force-free.
     force_true = np.zeros(expected_force_shape, dtype=np.float32)
 
     if force_true.shape != expected_force_shape:
@@ -650,7 +636,6 @@ def run_simulation(
     if not np.isfinite(force_true).all():
         raise ValueError("force schedule contains NaN or inf values")
 
-    # Replay contract: obstacle cells must be exactly zero in each coarse frame.
     obs_vals = force_true[:, mask_c, :]
     if obs_vals.size > 0 and not np.all(obs_vals == 0.0):
         max_obs = float(np.max(np.abs(obs_vals)))
@@ -664,7 +649,6 @@ def run_simulation(
     if params.force_debug:
         print(f"[force_schedule] source=disabled shape={force_true.shape} mean|F|=0.000e+00")
 
-    # Save initial coarse frame
     save_idx = 0
     uc, vc = faces_to_centers(u, v)
     Uc[save_idx, ..., 0] = uc.astype(np.float32)
@@ -680,7 +664,7 @@ def run_simulation(
 
     save_idx += 1
 
-    # Main coarse loop: each coarse interval uses ONE fixed true force field
+    # Main coarse loop
     for k in range(T_force):
         Fk = force_true[k].astype(np.float64)
 
@@ -755,16 +739,16 @@ def run_simulation(
         "mu": np.float32(params.mu),
 
         # center observation fields
-        "u": Uc,                        # (T_obs, ny, nx, 2)
-        "p": Pc,                        # (T_obs, ny, nx)
+        "u": Uc,
+        "p": Pc,
 
         # exact replay fields
-        "u_faces": U_faces,             # (T_obs, ny, nx+1)
-        "v_faces": V_faces,             # (T_obs, ny+1, nx)
+        "u_faces": U_faces,
+        "v_faces": V_faces,
 
-        # true learnable target
-        "force": force_true.astype(np.float32),       # backward-compatible name
-        "force_true": force_true.astype(np.float32),  # explicit name
+        # forces
+        "force": force_true.astype(np.float32),
+        "force_true": force_true.astype(np.float32),
 
         "div": Div,
         "mask": mask_c.astype(np.uint8),

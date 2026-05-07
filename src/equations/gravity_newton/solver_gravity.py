@@ -25,9 +25,7 @@ def render_single_mass_potential_field(
 ) -> np.ndarray:
     """
     Render a softened Newtonian potential field on a 2D grid.
-
         Phi(x, y) = -G m / sqrt((x-xm)^2 + (y-ym)^2 + eps^2)
-
     Returns:
       phi: (Ny, Nx)
     """
@@ -52,7 +50,6 @@ def render_single_mass_potential_sequence_from_positions(
 ) -> np.ndarray:
     """
     positions_xy: (T,2)
-
     Returns:
       phi_seq: (T,1,Ny,Nx)
     """
@@ -87,10 +84,8 @@ def simulate_single_mass_potential_sequence(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Single-source constant-velocity sequence.
-
     The source trajectory is
         r(t_k) = r0 + v * (k * dt_saved)
-
     Returns:
       positions_saved:      (T,2)
       velocities_saved:     (T,2)

@@ -8,39 +8,31 @@ FORCE_MODES = ("none", "single_vortex", "vortex_pair", "wake_push", "shear_band"
 
 @dataclass
 class NSParamsMAC:
-    """Configuration for 2D MAC-grid Navier-Stokes simulations.
-
-    Force-generation contract:
-    - `force_true` is a center-grid interior body-force field on `(ny, nx, 2)`.
-    - It is applied inside the domain as an external source term in momentum.
-    - It is NOT the inflow boundary condition; inflow is controlled by
-      `inflow_type` and `u_in_max`.
-        - `force_mode` selects a structured family in
-            {none, single_vortex, vortex_pair, wake_push, shear_band}.
+    """
+    Configuration for 2D MAC-grid Navier-Stokes simulations.
     """
 
-    # Resolution
+    #Resolution
     nx: int = 128
     ny: int = 128
 
-    # Domain size
+    #Domain size
     lx: float = 1.0
     ly: float = 1.0
 
-    # Physical parameters
+    #Physical parameters
     rho: float = 1.0
     mu: float = 1e-3  # dynamic viscosity
 
-    # Time
-    dt: float = 2.5e-2          # internal stable solver step (dt_base)
-    steps: int = 256           # total INTERNAL steps
-    save_stride: int = 8        # coarse interval = save_stride * dt
+    dt: float = 2.5e-2 # internal stable solver step (dt_base)
+    steps: int = 256 # total INTERNAL steps
+    save_stride: int = 8 # coarse interval = save_stride * dt
     save_div: bool = False
 
     # Reynolds parameterization
     Re: float | None = None
 
-    # Obstacle selection
+    #obstacle selection
     obstacle_kind: str = "circle"
     obstacle_naca: str = "0012"
     obstacle_chord: float = 0.25
@@ -55,7 +47,7 @@ class NSParamsMAC:
     u_in_max: float = 1.0
     inflow_type: str = "poiseuille"  # "uniform" | "poiseuille"
 
-    # Obstacle mask at centers (ny,nx)
+    #obstacle mask at centers (ny,nx)
     obstacle_mask: Optional[np.ndarray] = None
 
     # Poisson solver
@@ -70,16 +62,13 @@ class NSParamsMAC:
     # Optional startup settling
     warmup_steps: int = 0
 
-    # -----------------------------
-    # TRUE coarse force schedule for diffusion/force-video training
-    # -----------------------------
-    force_mode: str = "none"            # one of FORCE_MODES (structured force family)
-    force_amp: float = 0.0              # body-force amplitude in physical units
-    force_num_blobs: int = 2            # basis count per coarse interval
-    force_sigma_min: float = 0.05       # spatial scale lower bound (physical units)
-    force_sigma_max: float = 0.20       # spatial scale upper bound (physical units)
-    force_seed: int = 0                 # deterministic force schedule seed
-    force_ar: float = 0.0               # AR(1) persistence, 0 <= force_ar < 1
+    force_mode: str = "none"
+    force_amp: float = 0.0
+    force_num_blobs: int = 2
+    force_sigma_min: float = 0.05
+    force_sigma_max: float = 0.20
+    force_seed: int = 0
+    force_ar: float = 0.0
     force_debug: bool = False
 
     def L_ref_for_re(self) -> float:

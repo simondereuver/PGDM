@@ -57,6 +57,5 @@ class FieldScaler:
         return torch.sinh(y) * s
 
 
-# Backward-compatible aliases
 FluxScaler = FieldScaler
 PhiScaler = FieldScaler

@@ -9,11 +9,7 @@ class FluxScaler:
 
     Modes:
       - "linear": x_scaled = x / scale
-      - "asinh":  x_scaled = asinh(x / scale)   (recommended)
-
-    Notes:
-      - No clipping is applied here.
-      - For conditioning maps you can still clamp to [0,1] if you want, but do NOT clip flux.
+      - "asinh":  x_scaled = asinh(x / scale)
     """
 
     def __init__(self, mode: str, scale: float, eps: float = 1e-12):
@@ -29,14 +25,12 @@ class FluxScaler:
         s = self.scale + self.eps
         if self.mode in {"linear", "std"}:
             return (x / s).astype(np.float32)
-        # asinh
         return np.arcsinh(x / s).astype(np.float32)
 
     def inverse_np(self, y: np.ndarray) -> np.ndarray:
         s = self.scale
         if self.mode in {"linear", "std"}:
             return (y * s).astype(np.float32)
-        # asinh
         return (np.sinh(y) * s).astype(np.float32)
 
     def forward_torch(self, x: torch.Tensor) -> torch.Tensor:
