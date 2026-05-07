@@ -1,10 +1,18 @@
 # PGDM: Physics-Guided Diffusion Models for Symbolic Regression
 
-This repository accompanies our NeurIPS paper (to appear) and provides a full pipeline for physics-guided data generation, diffusion modeling, corrector training, and symbolic regression on two PDE systems: incompressible Navier-Stokes and 2D heat conduction.
+This repository accompanies our NeurIPS paper (to appear) and provides a full pipeline for physics-guided data generation, diffusion modeling, corrector training, and symbolic regression on three PDE systems: incompressible Navier-Stokes, 2D heat conduction and single-mass Newtonian potential.
 
 ## Abstract
 
-Fill in later.
+## Abstract
+
+Symbolic regression (SR) is a family of methods that searches for an explicit mathematical expression that best explains the relationship between variables directly from data, without assuming a predefined equation form. SR has repeatedly shown its ability to recover interpretable governing equations directly from data, often being a central component in physical scientific discovery systems. However, its success is often limited by sparse sampling, noise, and incomplete coverage of the underlying dynamics. Previous studies show that data enrichment could, in principle, mitigate these limitations, although generating additional samples that are both statistically realistic and physically admissible remains a major challenge. In this study, we introduce a physics-guided latent diffusion framework for enriching datasets used in SR. Our approach combines a variational autoencoder, a latent diffusion model, and a physics-informed corrector to generate synthetic spatiotemporal observations that respect governing constraints while expanding the effective support of the training data, aiming to improve downstream SR recovery.
+
+We test our framework on three canonical spatiotemporal physical dynamics: heat conduction, Navier--Stokes flow, and the single-mass Newtonian gravitational potential, using three popular out-of-the-box SR models: GPLearn, DEAP, and PySR. In the heat-conduction task, physics-corrected completion consistently reduces $q$-MSE to approximately $10^{-4}$ across all sparsity levels and SR backends, while increasing $q$-$R^2$ to $0.9667$-$0.9994$. In the Navier--Stokes task, the strongest gains occur in the highly sparse regimes: for $N=2$ and $N=4$, Real+PhysDM achieves the best $\partial_t v$-MSE and $\partial_t v$-$R^2$ for all three SR backends, with $R^2$ values reaching $0.7413$. For the gravitational-potential task, Real+PhysDM generally improves recovery over both Real-only and uncorrected DM for GPLearn and PySR, reaching $\phi$-$R^2$ values up to $0.9630$, while remaining substantially better than uncorrected DM across all SR backends.
+
+Field-level and physical-validity metrics further show that the corrector improves the generated data in physically meaningful ways. For heat conduction, the Fourier residual RMSE decreases from $2.0390$ to $0.0754$, a $96.30\%$ reduction. For Navier--Stokes, the momentum residual loss decreases from $3.1551$ to $0.2761$, a $91.25\%$ reduction. For the gravitational-potential task, the constant-velocity residual decreases by $99.97\%$, trajectory RMSE by $98.64\%$, and fitted mass error by $97.51\%$.
+
+These results suggest that physics-informed generative enrichment can serve as a data-centric complement to SR, improving robustness, interpretability, and equation discovery in scientific machine-learning workflows for complex dynamical systems.
 
 ## Overview
 
@@ -15,6 +23,7 @@ PGDM is a modular framework that combines:
 - symbolic regression backends (PySR, DEAP-GP, gplearn) for equation recovery,
 - evaluation utilities for fidelity and physical consistency metrics.
 
+Certain directories are not present in this repository, as their contents are too large to be stored on github. There will automatically be generated when running the commands listed below
 ## Table of contents
 
 - Overview
@@ -34,11 +43,7 @@ PGDM is a modular framework that combines:
 ## Repository layout
 
 - `src/`: core training, data loaders, evaluation scripts, symbolic regression, and aggregation
-- `jobs/`: Slurm scripts (the Python commands are shown below)
-- `data/`: cached datasets and splits
-- `checkpoints/`: model checkpoints
 - `results/`: SR outputs, fidelity evaluations, and aggregated tables
-- `runs/`, `outputs/`, `notebooks/`, `diagnostics/`: logs and analysis utilities
 
 ## Setup
 
@@ -103,15 +108,15 @@ The pipeline is composed of four primary components:
 
 All SR outputs are written under `results/NS_KEEP_N_0_RESULTS/`.
 
-Navier-Stokes (DEAP):
+Navier-Stokes All (DEAP + GPLearn + PySR):
 
 ```
 python -m src.SR.run_all_ns_backends \
 	--backends deap \
-	--out-dir results/NS_KEEP_N_0_RESULTS/KEEP_N_0_prod_ns_deap_v_independent_128_final_$(date +%Y%m%d_%H%M%S) \
-	--dm-ckpt checkpoints/unet3d_ns_lat128_20260419-023648.pt \
-	--corrector-ckpt checkpoints/ns_field_corrector/run_corr_dm_lat128_r7_long_gentle/corrector_best.pt \
-	--data-root data/ns2d \
+	--out-dir <directory> \
+	--dm-ckpt <model_checkpoint> \
+	--corrector-ckpt <model_checkpoint> \
+	--data-root <directory> \
 	--split test \
 	--equation v \
 	--num-seq 30 \
@@ -136,30 +141,7 @@ python -m src.SR.run_all_ns_backends \
 	--deap-mutpb 0.2 \
 	--deap-complexity-penalty 1e-4 \
 	--deap-function-set add,sub,mul,div \
-	--keep-n-real-policy full_range_uniform
-```
-
-Navier-Stokes (gplearn):
-
-```
-python -m src.SR.run_all_ns_backends \
-	--backends gplearn \
-	--out-dir results/NS_KEEP_N_0_RESULTS/KEEP_N_0_prod_ns_gplearn_v_independent_128_final_$(date +%Y%m%d_%H%M%S) \
-	--dm-ckpt checkpoints/unet3d_ns_lat128_20260419-023648.pt \
-	--corrector-ckpt checkpoints/ns_field_corrector/run_corr_dm_lat128_r7_long_gentle/corrector_best.pt \
-	--data-root data/ns2d \
-	--split test \
-	--equation v \
-	--num-seq 30 \
-	--seeds 0,1,2,3,4 \
-	--keep-n-real-list 0 \
-	--budget-mode independent \
-	--crop-h 64 \
-	--crop-w 64 \
-	--max-points 132000 \
-	--dm-steps 80 \
-	--dm-rho 7.0 \
-	--viscous-feature-mode raw \
+	--keep-n-real-policy full_range_uniform \
 	--gplearn-niterations 8 \
 	--gplearn-population-size 500 \
 	--gplearn-tournament-size 20 \
@@ -169,30 +151,7 @@ python -m src.SR.run_all_ns_backends \
 	--gplearn-init-depth-min 1 \
 	--gplearn-init-depth-max 4 \
 	--gplearn-gp-verbose 0 \
-	--keep-n-real-policy full_range_uniform
-```
-
-Navier-Stokes (PySR):
-
-```
-python -m src.SR.run_all_ns_backends \
-	--backends pysr \
-	--out-dir results/NS_KEEP_N_0_RESULTS/KEEP_N_0_prod_ns_pysr_v_independent_128_final_$(date +%Y%m%d_%H%M%S) \
-	--dm-ckpt checkpoints/unet3d_ns_lat128_20260419-023648.pt \
-	--corrector-ckpt checkpoints/ns_field_corrector/run_corr_dm_lat128_r7_long_gentle/corrector_best.pt \
-	--data-root data/ns2d \
-	--split test \
-	--equation v \
-	--num-seq 30 \
-	--seeds 0,1,2,3,4 \
-	--keep-n-real-list 0 \
-	--budget-mode independent \
-	--crop-h 64 \
-	--crop-w 64 \
-	--max-points 132000 \
-	--dm-steps 80 \
-	--dm-rho 7.0 \
-	--viscous-feature-mode raw \
+	--keep-n-real-policy full_range_uniform \
 	--pysr-niterations 3 \
 	--pysr-population-size 20 \
 	--pysr-parsimony 0.0 \
@@ -201,15 +160,15 @@ python -m src.SR.run_all_ns_backends \
 	--keep-n-real-policy full_range_uniform
 ```
 
-Heat conduction (DEAP):
+Heat conduction All (DEAP + GPLearn + PySR):
 
 ```
 python -m src.SR.run_all_heat_backends \
-	--backends deap \
-	--out-dir results/NS_KEEP_N_0_RESULTS/KEEP_N_0_prod_hc_deap_primary_30seq_5seed_$(date +%Y%m%d_%H%M%S) \
-	--dm-ckpt checkpoints/tamas_hc_models/unet3d_latent_lat64_phys.pt \
-	--corrector-ckpt checkpoints/tamas_hc_models/corrector_best.pt \
-	--data-root data/heat_conduction \
+	--backends deap, gplearn, pysr \
+	--out-dir <directory> \
+	--dm-ckpt <model_checkpoint> \
+	--corrector-ckpt <model_checkpoint> \
+	--data-root <directory> \
 	--split test \
 	--num-seq 30 \
 	--seeds 0,1,2,3,4 \
@@ -225,53 +184,9 @@ python -m src.SR.run_all_heat_backends \
 	--deap-generations 12 \
 	--deap-tournament-size 7 \
 	--deap-height-limit 6 \
-	--deap-complexity-penalty 1e-4
-```
-
-Heat conduction (gplearn):
-
-```
-python -m src.SR.run_all_heat_backends \
-	--backends gplearn \
-	--out-dir results/NS_KEEP_N_0_RESULTS/KEEP_N_0_prod_hc_gplearn_500x8_30seq_5seed_$(date +%Y%m%d_%H%M%S) \
-	--dm-ckpt checkpoints/tamas_hc_models/unet3d_latent_lat64_phys.pt \
-	--corrector-ckpt checkpoints/tamas_hc_models/corrector_best.pt \
-	--data-root data/heat_conduction \
-	--split test \
-	--num-seq 30 \
-	--seeds 0,1,2,3,4 \
-	--keep-n-real-list 0 \
-	--budget-mode independent \
-	--crop-h 64 \
-	--crop-w 64 \
-	--max-points 132000 \
-	--dm-steps 80 \
-	--dm-rho 7.0 \
-	--save-every 1 \
+	--deap-complexity-penalty 1e-4 \
 	--gplearn-population-size 500 \
-	--gplearn-generations 8
-```
-
-Heat conduction (PySR):
-
-```
-python -m src.SR.run_all_heat_backends \
-	--backends pysr \
-	--out-dir results/NS_KEEP_N_0_RESULTS/KEEP_N_0_prod_hc_pysr_primary_30seq_5seed_$(date +%Y%m%d_%H%M%S) \
-	--dm-ckpt checkpoints/tamas_hc_models/unet3d_latent_lat64_phys.pt \
-	--corrector-ckpt checkpoints/tamas_hc_models/corrector_best.pt \
-	--data-root data/heat_conduction \
-	--split test \
-	--num-seq 30 \
-	--seeds 0,1,2,3,4 \
-	--keep-n-real-list 0 \
-	--budget-mode independent \
-	--crop-h 64 \
-	--crop-w 64 \
-	--max-points 132000 \
-	--dm-steps 80 \
-	--dm-rho 7.0 \
-	--save-every 1 \
+	--gplearn-generations 8 \
 	--pysr-niterations 3 \
 	--pysr-population-size 20 \
 	--pysr-parsimony 0.0 \
@@ -279,6 +194,37 @@ python -m src.SR.run_all_heat_backends \
 	--pysr-model-selection best
 ```
 
+Gravity All(DEAP + GPLearn + PySR):
+```
+python -m src_gravity.SR.run_all_gravity_backends \
+  --backends gplearn, gplearn, pysr  \
+  --out-dir <directory> \
+  --dm-ckpt <model_checkpoint> \
+  --corrector-ckpt <model_checkpoint> \
+  --data-root <directory>  \
+  --split test  \
+  --num-seq 30  \
+  --seeds 0,1,2,3,4   \
+  --keep-n-real-list 0   \
+  --budget-mode independent   \
+  --crop-h 64   \
+  --crop-w 64   \
+  --max-points 50000  \
+  --dm-steps 80  \
+  --dm-rho 7.0  \
+  --source-mask-radius-factor 0.0  \
+  --deap-niterations 100  \
+  --deap-population-size 300  \
+  --deap-workers 8 \
+  --gplearn-niterations 50 \
+  --gplearn-population-size 100 \
+  --gplearn-gp-n-jobs 8 \
+  --pysr-niterations 8  \
+  --pysr-population-size 20  \
+  --pysr-maxsize 15  \
+  --pysr-parallelism multiprocessing \
+  --pysr-procs 8
+```
 Sparsity experiments: set `--keep-n-real-list 2,4,8,16` (or any list you want) to mix real data with synthetic sequences.
 
 ### Aggregate SR results
@@ -326,9 +272,6 @@ python -m src.direct_ns_fidelity_eval \
 	--device cuda
 ```
 
-Paper metrics (output columns in `metrics.csv`):
-- Heat: `flux_mse_to_gt`, `flux_r2_to_gt`, `q_mse_to_gt`, `q_r2_to_gt`, `temp_recon_mse_to_gt`, `temp_recon_r2_to_gt`, `divq_mse_to_gt`, `fourier_l1`, `fourier_rmse`
-- Navier-Stokes: `mse_to_gt`, `loss_div`, `loss_mom`, `loss_bc`, `loss_p_gauge`, `loss_p_solid`, `solid_face_vel_abs_mean`
 
 ## Training the generative models
 
@@ -426,16 +369,70 @@ python -m src.train_field_corrector_ns \
 
 Note: the corrector trainer does not expose `w_stay` or `w_deriv` as CLI flags.
 
-### Heat conduction training
 
-Fill in later.
+### Heat conduction VAE
+```
+	python -m src.train_vae
+```
 
+### Heat conduction diffusion model
+```
+	python -m src.train_ldm_hc
+```
+### Heat conduction corrector cache
+```
+	python -m src.precompute_corrector_cache_hc \
+  		--dm_ckpt <model_checkpoint> \
+  		--out_dir <directory> \
+  		--B 4096 \
+  		--batch_size 1 \
+  		--steps 80 \
+  		--rho 7.0
+```
+### Heat conduction corrector
+```
+	python -m src.train_flux_corrector_hc \
+  		--cache_dir <directory> \
+  		--batch_size 8 \
+  		--epochs 100 \
+  		--base_ch 32 \
+  		--depth 3 \
+  		--w_sup 1.0 \
+  		--w_stay 0.05 \
+  		--w_phys 1.0 \
+  		--w_pde 0.125 \
+  		--w_fourier 2.5 \
+  		--w_t_recon 0.25 \
+  		--w_fourier_recon 0.5
+```
+### Gravity VAE
+```
+	python -m src.train_vae_gravity 
+```
+### Gravity diffusion model
+	python -m src_gravity.train_ldm_gravity \
+	--vae_ckpt <model_checkpoint>
+### Gravity Corrector cache
+```
+	python -m src.cache_gravity_corrector_data \
+	  --dm_ckpt <model_checkpoint> \
+	  --out_dir <directory> \
+	  --batch_size 1 \
+	  --steps 80
+```
+### Gravity Corrector
+```
+	python -m src.train_gravity_corrector \
+	  --cache_dir data/gravity_corrector_cache/new \
+	  --batch_size 2 \
+	  --epochs 100
+```
 ## Data generation
 
 Data is generated on demand by the training and evaluation scripts:
 - `train_vae_ns` and `train_ldm_ns` call `load_or_generate_ns_data` and will create caches in `data/ns2d` if missing.
 - `direct_heat_fidelity_eval` calls `load_or_generate_heat_flux` and will create heat conduction caches in `data/heat_conduction` if missing.
-
+- similarly for gravity `train_vae_gravity` and all other relevant scripts will call `load_or_generate_gravity_potential` and will create caches in `data/gravity_newton`
 ## Dependencies
 
 Core dependencies (see `requirements.txt` for the full list):
