@@ -1,15 +1,3 @@
-"""
-Obstacle mask generation for the 2D incompressible Navier-Stokes solver.
-
-Supported kinds (via `NSParamsMAC.obstacle_kind`):
-  - "circle": cylinder obstacle (backward-compatible with the previous
-	`make_obstacle_mask_circle` logic).
-  - "airfoil_naca4": NACA 4-digit airfoil rasterized as a polygon mask.
-
-All masks are defined on cell centers and returned with shape (ny, nx), indexed
-as mask[j, i] == mask[y, x]. True means solid.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -26,10 +14,10 @@ class ObstacleSpec:
 	cx: float
 	cy: float
 
-	# Circle
+	#Circle
 	radius: Optional[float] = None
 
-	# Airfoil
+	#Airfoil
 	naca: str = "0012"
 	chord: float = 0.25
 	aoa_deg: float = 0.0
@@ -73,12 +61,10 @@ def _naca4_polygon(
 	if thickness_scale is not None:
 		t = float(t) * float(thickness_scale)
 
-	# Cosine spacing for better leading-edge resolution.
 	beta = np.linspace(0.0, np.pi, resolution_n, dtype=np.float64)
-	x = 0.5 * chord * (1.0 - np.cos(beta))  # [0..c]
+	x = 0.5 * chord * (1.0 - np.cos(beta))
 	xc_rel = x / chord
 
-	# Thickness distribution (standard NACA).
 	yt = 5.0 * t * chord * (
 		0.2969 * np.sqrt(np.clip(xc_rel, 0.0, 1.0))
 		- 0.1260 * xc_rel
@@ -87,7 +73,6 @@ def _naca4_polygon(
 		- 0.1015 * (xc_rel**4)
 	)
 
-	# Camber line (symmetric if m==0).
 	yc_line = np.zeros_like(xc_rel)
 	dyc_dx = np.zeros_like(xc_rel)
 	if m > 0 and p > 0:
@@ -103,29 +88,24 @@ def _naca4_polygon(
 
 	theta = np.arctan(dyc_dx)
 
-	# Upper/lower surfaces.
 	xu = x - yt * np.sin(theta)
 	yu = chord * yc_line + yt * np.cos(theta)
 	xl = x + yt * np.sin(theta)
 	yl = chord * yc_line - yt * np.cos(theta)
 
-	# Build a closed polygon: TE (upper) -> LE -> TE (lower).
 	x_poly = np.concatenate([xu[::-1], xl[1:]])
 	y_poly = np.concatenate([yu[::-1], yl[1:]])
 	poly_local = np.stack([x_poly, y_poly], axis=1)
 
-	# Place quarter-chord at (cx, cy).
 	ref = np.array([0.25 * chord, 0.0], dtype=np.float64)
 	poly = poly_local - ref
 
-	# Rotate around reference point.
 	ang = np.deg2rad(float(aoa_deg))
 	ca = float(np.cos(ang))
 	sa = float(np.sin(ang))
 	R = np.array([[ca, -sa], [sa, ca]], dtype=np.float64)
 	poly = (poly @ R.T) + np.array([cx, cy], dtype=np.float64)
 
-	# Ensure closed explicitly.
 	if not np.allclose(poly[0], poly[-1]):
 		poly = np.vstack([poly, poly[0]])
 
@@ -161,7 +141,7 @@ def obstacle_factory(params: NSParamsMAC, xc: np.ndarray, yc: np.ndarray) -> np.
 	kind = str(getattr(params, "obstacle_kind", "circle"))
 
 	cx = float(params.obstacle_cx)
-	cy = float(params.obstacle_cy)  # set in NSParamsMAC.__post_init__ if None
+	cy = float(params.obstacle_cy)
 
 	if kind == "circle":
 		r = float(params.obstacle_radius)

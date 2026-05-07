@@ -4,14 +4,14 @@ import numpy as np
 
 def compute_div_q(q, dx=1):
     """
-    Compute divergence of heat flux ∇·q from a cell-centered flux field.
+    Compute divergence of heat flux grad q from a cell-centered flux field.
 
     Parameters
     ----------
     q : np.ndarray, shape (2, Ny, Nx)
         Heat flux field [qx, qy]
     dx : float
-        Grid spacing (assumed equal in x and y)
+        Grid spacing (equal in x and y)
 
     Returns
     -------
@@ -28,7 +28,7 @@ def compute_div_q(q, dx=1):
         (qy[2:, 1:-1] - qy[:-2, 1:-1])
     ) / (2.0 * dx)
 
-    # Neumann BCs (copy interior)
+    # Neumann BCs
     div_q[0, :]  = div_q[1, :]
     div_q[-1, :] = div_q[-2, :]
     div_q[:, 0]  = div_q[:, 1]
@@ -40,8 +40,7 @@ def calc_T(T, S, q, dt, rho_c=1.0):
     """
     One explicit time step for temperature update.
 
-    Parameters
-    ----------
+    Parameters:
     T : np.ndarray, shape (128, 128)
         Current temperature field
     S : np.ndarray, shape (128, 128)
@@ -59,6 +58,4 @@ def calc_T(T, S, q, dt, rho_c=1.0):
         Updated temperature field
     """
     return T + dt * (S - compute_div_q(q)) / rho_c
-
-if __name__ == "__main__":
     

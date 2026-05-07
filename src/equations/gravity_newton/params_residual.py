@@ -10,9 +10,6 @@ from src.equations.gravity_newton.solver import simulate_single_mass_potential_s
 
 G_DEFAULT = 1.0
 
-# Residual-version dataset:
-# keep enough variation to make residual motion non-trivial,
-# but avoid the most extreme combinations that made training noisy.
 MASS_MIN_ALLOWED = 20.0
 MASS_MAX_ALLOWED = 80.0
 
@@ -247,7 +244,7 @@ def generate_new_gravity_newton_data(
         acc_list.append(accelerations.astype(np.float32))
         params_list.append(params)
 
-    final_data = np.stack(data_list, axis=0)  # (B,T,1,Ny,Nx)
+    final_data = np.stack(data_list, axis=0)
 
     outs: list[Any] = [final_data]
     if return_positions:

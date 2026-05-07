@@ -7,13 +7,10 @@ import numpy as np
 from .params import NSParamsMAC
 from .solver import run_simulation
 
-# --------------------------------------------------
-# Main fixed-nu regime for DM+SR for MAIN EXPERIMENT
-# --------------------------------------------------
 FIXED_RHO = 1.0
 U_IN_RANGE = (0.55, 0.90)
 R_RANGE = (0.075, 0.105)
-RE_RANGE = (80.0, 250.0)   # example stable band
+RE_RANGE = (80.0, 250.0)   #stable band
 LX = 4.0
 LY = 1.0
 
@@ -22,7 +19,7 @@ def sample_ns_params(rng: np.random.Generator, *, nx: int, ny: int) -> NSParamsM
 
     u_in = float(rng.uniform(*U_IN_RANGE))
     r = float(rng.uniform(*R_RANGE))
-    Re = float(rng.uniform(*RE_RANGE))   # sample Re directly
+    Re = float(rng.uniform(*RE_RANGE))   #sample Re
 
     params = NSParamsMAC(
         nx=nx,
@@ -40,7 +37,7 @@ def sample_ns_params(rng: np.random.Generator, *, nx: int, ny: int) -> NSParamsM
         obstacle_cy=0.5,
         obstacle_aoa_deg=0.0,
         u_in_max=u_in,
-        Re=Re,                 # this now gives variable mu/nu
+        Re=Re,
         raise_on_cfl=False,
         save_div=False,
         force_mode="none",
@@ -68,8 +65,8 @@ def generate_ns_dataset_chunk(
         sdf:  (B,1,H,W)   float32
         params_list: list[dict]
         uvp_obs (optional): (B,T+1,3,H,W) float32
-        u_faces_obs (optional payload-only): (B,T+1,H,W+1) float32
-        v_faces_obs (optional payload-only): (B,T+1,H+1,W) float32
+        u_faces_obs (store_uv_faces=True): (B,T+1,H,W+1) float32
+        v_faces_obs (store_uv_faces=True): (B,T+1,H+1,W) float32
 
     If return_payload=True, returns a dict with:
         mask:    (B,1,H,W)
@@ -78,8 +75,8 @@ def generate_ns_dataset_chunk(
         uvp_obs (optional): (B,T+1,3,H,W)
         p_obs (optional): (B,T+1,H,W)
         force_true: (B,T,2,H,W) legacy positional slot
-        u_faces_obs (optional when store_uv_faces=True): (B,T+1,H,W+1)
-        v_faces_obs (optional when store_uv_faces=True): (B,T+1,H+1,W)
+        u_faces_obs (store_uv_faces=True): (B,T+1,H,W+1)
+        v_faces_obs (store_uv_faces=True): (B,T+1,H+1,W)
     """
     rng = np.random.default_rng(seed)
     mask_list, sdf_list, uvp_list, force_list, params_list = [], [], [], [], []
@@ -110,9 +107,9 @@ def generate_ns_dataset_chunk(
 
         out = run_simulation(params)
 
-        U = out["u"].astype(np.float32)  # (T_obs,H,W,2)
-        P = out["p"].astype(np.float32)  # (T_obs,H,W)
-        uvp = np.stack([U[..., 0], U[..., 1], P], axis=1).astype(np.float32)  # (T_obs,3,H,W)
+        U = out["u"].astype(np.float32)
+        P = out["p"].astype(np.float32)
+        uvp = np.stack([U[..., 0], U[..., 1], P], axis=1).astype(np.float32)
 
         if store_uv_faces:
             u_faces_obs = np.asarray(out["u_faces"], dtype=np.float32)
@@ -168,7 +165,7 @@ def generate_ns_dataset_chunk(
         meta["sampled_nu"] = float(params.mu / params.rho)
         meta["u_in_range"] = [float(U_IN_RANGE[0]), float(U_IN_RANGE[1])]
         meta["radius_range"] = [float(R_RANGE[0]), float(R_RANGE[1])]
-        meta["true_x3_coeff"] = float(params.mu / params.rho)  # for sanity check of true physics
+        meta["true_x3_coeff"] = float(params.mu / params.rho)
         params_list.append(meta)
 
         if store_uvp:
@@ -184,12 +181,12 @@ def generate_ns_dataset_chunk(
     if pbar is not None:
         pbar.close()
 
-    mask_arr = np.stack(mask_list, axis=0)  # (B,1,H,W)
-    sdf_arr = np.stack(sdf_list, axis=0)    # (B,1,H,W)
-    uvp_arr = np.stack(uvp_list, axis=0) if store_uvp else None  # (B,T+1,3,H,W)
-    force_arr = np.stack(force_list, axis=0)  # (B,T,2,H,W)
-    u_faces_arr = np.stack(u_faces_list, axis=0) if store_uv_faces else None  # (B,T+1,H,W+1)
-    v_faces_arr = np.stack(v_faces_list, axis=0) if store_uv_faces else None  # (B,T+1,H+1,W)
+    mask_arr = np.stack(mask_list, axis=0)
+    sdf_arr = np.stack(sdf_list, axis=0)
+    uvp_arr = np.stack(uvp_list, axis=0) if store_uvp else None
+    force_arr = np.stack(force_list, axis=0)
+    u_faces_arr = np.stack(u_faces_list, axis=0) if store_uv_faces else None
+    v_faces_arr = np.stack(v_faces_list, axis=0) if store_uv_faces else None
 
     if return_payload:
         payload = {

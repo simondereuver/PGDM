@@ -34,8 +34,6 @@ def extract_positions_from_body_maps(
     dx: float = 1.0,
 ) -> np.ndarray:
     """
-    Estimate tracked body positions from 2-channel rendered maps.
-
     Input:
       body_maps: (T,2,H,W)
 
