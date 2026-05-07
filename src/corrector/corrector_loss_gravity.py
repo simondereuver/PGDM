@@ -93,9 +93,6 @@ def _differentiable_inverse_fit_single_mass_from_phi(
     beta: float,
     known_mass: torch.Tensor | None,
 ) -> dict[str, torch.Tensor]:
-    """
-    Differentiable inverse fit used inside the training loss.
-    """
     if phi_seq.ndim != 5 or phi_seq.shape[1] != 1:
         raise ValueError(f"phi_seq must be (B,1,T,H,W), got {tuple(phi_seq.shape)}")
 

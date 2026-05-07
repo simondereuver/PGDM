@@ -84,20 +84,18 @@ class Unet(nn.Module, DiffusionInterface):
             nn.Linear(temb_ch, temb_ch),
         )
 
-        # ---- ctx resolutions for cross-attn ----
+        #  ctx resolutions for cross-attn 
         bottleneck_res = in_dim // (2 ** (len(channels) - 1))
         self.ctx_resolutions = sorted(set(list(self.attn_resolutions) + [bottleneck_res]))
 
-        # spatial pos enc per ctx resolution (adapter will use this)
         self.ctx_pos = nn.ModuleDict({
             str(r): PositionalEncoding(ctx_dim, r, r) for r in self.ctx_resolutions
         })
 
-        # time embedding for ctx tokens (kept for compat / future use)
+        # time embedding for ctx tokens
         self.ctx_time_emb = nn.Embedding(self.seq_len, ctx_dim)
         nn.init.normal_(self.ctx_time_emb.weight, std=0.02)
 
-        # maps -> ctx_dim (per-pixel 1x1 conv) (adapter will use this)
         self.cond_map_proj2d = nn.Conv2d(self.cond_map_channels, ctx_dim, kernel_size=1)
 
         # Cond adapter
@@ -117,7 +115,6 @@ class Unet(nn.Module, DiffusionInterface):
                 cond_vec_dim=self.cond_vec_dim,
             )
 
-        # ---- EARLY MAP INJECTION: conv_in takes x + maps ----
         self.conv_in = nn.Conv3d(
             in_ch + self.cond_map_channels,
             channels[0],
@@ -126,7 +123,6 @@ class Unet(nn.Module, DiffusionInterface):
             padding=(0, 1, 1),
         )
 
-        # down path
         self.down_blocks = nn.ModuleList()
         self.downsamples = nn.ModuleList()
 
@@ -159,14 +155,12 @@ class Unet(nn.Module, DiffusionInterface):
             else:
                 self.downsamples.append(nn.Identity())
 
-        # mid
         self.mid1 = ResnetBlock3D(in_ch=curr_ch, out_ch=curr_ch, dropout=dropout, temb_channels=temb_ch)
         self.mid_spatial_attn = SpatialAttnBlock(curr_ch, pos_emb=PositionalEncoding(curr_ch, curr_res, curr_res))
         self.mid_temporal_attn = TemporalAttnBlock(curr_ch, pos_emb=nn.Embedding(self.seq_len, curr_ch))
         self.mid_cross_attn = CrossAttnBlock3D(curr_ch, ctx_dim)
         self.mid2 = ResnetBlock3D(in_ch=curr_ch, out_ch=curr_ch, dropout=dropout, temb_channels=temb_ch)
 
-        # up path
         self.upsamples = nn.ModuleList()
         self.up_blocks = nn.ModuleList()
 
@@ -210,8 +204,7 @@ class Unet(nn.Module, DiffusionInterface):
             nn.Conv3d(curr_ch, out_ch, kernel_size=(1, 3, 3), stride=1, padding=(0, 1, 1)),
         )
 
-    # ------------------ ctx helpers ------------------
-
+    #  ctx helper
     def _pick_ctx(self, ctx_by_res: dict[int, torch.Tensor], curr_res: int) -> torch.Tensor | None:
         if not ctx_by_res:
             return None
@@ -220,7 +213,6 @@ class Unet(nn.Module, DiffusionInterface):
         nearest = min(ctx_by_res.keys(), key=lambda r: abs(r - curr_res))
         return ctx_by_res[nearest]
 
-    # ------------------ forward ------------------
 
     def forward(self, x: torch.Tensor, sigma: torch.Tensor, cond: dict | None = None) -> torch.Tensor:
         """
@@ -231,16 +223,13 @@ class Unet(nn.Module, DiffusionInterface):
         B = x.shape[0]
         self._debug_forward_count += 1
 
-        # sigma -> (B,)
         if sigma.dim() == 0:
             sigma_vec = sigma[None].repeat(B)
         else:
             sigma_vec = sigma.view(B, -1)[:, 0]
 
-        # sigma embedding
         temb = self.sig_embed(B, sigma_vec)  # (B,temb_ch)
 
-        # --- Adapt conditioning via adapter ---
         adapted = self.cond_adapter(
             x=x,
             temb=temb,
@@ -256,10 +245,9 @@ class Unet(nn.Module, DiffusionInterface):
         if adapted.temb_delta is not None:
             temb = temb + adapted.temb_delta.to(dtype=temb.dtype)
 
-        maps = adapted.inj_maps          # (B,Cc,H,W) or None
-        ctx_by_res = adapted.ctx_by_res  # dict res -> (B, r*r, ctx_dim)
+        maps = adapted.inj_maps        
+        ctx_by_res = adapted.ctx_by_res  
 
-        # ---- EARLY INJECTION ----
         Hx, Wx = x.shape[-2], x.shape[-1]
         T = x.shape[2]
 
@@ -269,11 +257,11 @@ class Unet(nn.Module, DiffusionInterface):
             if maps.shape[-2:] != (Hx, Wx):
                 maps = F.interpolate(maps, size=(Hx, Wx), mode="area")
 
-        maps_3d = maps[:, :, None].expand(-1, -1, T, -1, -1)  # (B, Cc, T, Hx, Wx)
-        x_in = torch.cat([x, maps_3d], dim=1)                 # (B, in_ch+Cc, T, H, W)
+        maps_3d = maps[:, :, None].expand(-1, -1, T, -1, -1)  
+        x_in = torch.cat([x, maps_3d], dim=1)                 
         h = self.conv_in(x_in)
 
-        # down
+
         skips = []
         for i, (level_blocks, down) in enumerate(zip(self.down_blocks, self.downsamples)):
             for block in level_blocks:
@@ -288,7 +276,7 @@ class Unet(nn.Module, DiffusionInterface):
                 skips.append(h)
             h = down(h)
 
-        # mid
+
         h = self.mid1(h, temb)
         h = self.mid_spatial_attn(h)
         h = self.mid_temporal_attn(h)
@@ -297,7 +285,7 @@ class Unet(nn.Module, DiffusionInterface):
             h = self.mid_cross_attn(h, ctx)
         h = self.mid2(h, temb)
 
-        # up
+
         for up, level_blocks in zip(self.upsamples, self.up_blocks):
             h = up(h)
             skip = skips.pop()

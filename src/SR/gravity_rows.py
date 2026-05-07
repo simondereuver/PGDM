@@ -21,9 +21,9 @@ def canon_phi_THW(x: np.ndarray) -> np.ndarray:
         x = x[0]
 
     if x.ndim == 4:
-        if x.shape[1] == 1:   # (T,1,H,W)
+        if x.shape[1] == 1:   
             return x[:, 0]
-        if x.shape[0] == 1:   # (1,T,H,W)
+        if x.shape[0] == 1:   
             return x[0]
 
     if x.ndim == 3:
@@ -96,8 +96,8 @@ def build_gravity_sr_rows_single(
 
     Pixels too close to either body are masked out to avoid singular domination.
     """
-    phi_seq = canon_phi_THW(phi_data)              # (T,H,W)
-    pos_seq = canon_positions_T22(positions_data)  # (T,2,2)
+    phi_seq = canon_phi_THW(phi_data)              
+    pos_seq = canon_positions_T22(positions_data)  
     masses = np.asarray(masses, dtype=np.float32).reshape(-1)
 
     if masses.shape != (2,):

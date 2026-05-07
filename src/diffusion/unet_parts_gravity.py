@@ -4,7 +4,6 @@ import torch.nn.functional as F
 from einops import rearrange
 
 def Normalize3D(ch):
-    #this relies on channels being divisible by 32
     return torch.nn.GroupNorm(num_groups=32, num_channels=ch, eps=1e-6, affine=True)
 
 def Upsample3D(ch):
@@ -16,12 +15,6 @@ def Upsample3D(ch):
 def Downsample3D(ch):
     return nn.Conv3d(ch, ch, kernel_size=(1,3,3), stride=(1,2,2), padding=(0,1,1))
 
-#can be nice to test this as well
-#def Downsample3D(ch):
-#    return nn.Sequential(
-#        nn.AvgPool3d(kernel_size=(1,2,2), stride=(1,2,2)),
-#        nn.Conv3d(ch, ch, kernel_size=(1,3,3), padding=(0,1,1)),
-#    )
 
 class ResnetBlock3D(nn.Module):
     def __init__(self, *, in_ch, out_ch=None, conv_shortcut=False,
@@ -32,21 +25,19 @@ class ResnetBlock3D(nn.Module):
         self.out_ch = out_ch
         self.use_conv_shortcut = conv_shortcut
 
-        # layer 1
         self.norm1 = Normalize3D(in_ch)
         self.act1  = nn.SiLU()
         self.conv1 = nn.Conv3d(in_ch, out_ch, kernel_size=(1,3,3), stride=1, padding=(0,1,1))
 
-        # FiLM: produce (scale, shift)
+        # FiLM: produce 
         self.temb_proj = nn.Sequential(
             nn.SiLU(),
             nn.Linear(temb_channels, 2 * out_ch),
         )
-        # optional stability: start as identity (scale=0, shift=0)
+        # optional stability: start as identity
         nn.init.zeros_(self.temb_proj[-1].weight)
         nn.init.zeros_(self.temb_proj[-1].bias)
 
-        # layer 2
         self.norm2 = Normalize3D(out_ch)
         self.act2  = nn.SiLU()
         self.drop  = nn.Dropout(dropout)
@@ -72,13 +63,13 @@ class ResnetBlock3D(nn.Module):
 
         return self.shortcut(x) + h
         
-#Positional Embeddings
+
 class PositionalEncoding(nn.Module):
     def __init__(self, C, H, W):
         super().__init__()
         self.pos = nn.Parameter(torch.zeros(1, C, 1, H, W))
         nn.init.normal_(self.pos, std=0.02)
-    def forward(self, x):  # x: (B,C,T,H,W)
+    def forward(self, x):  
         return x + self.pos
 
 class Attention(nn.Module):
@@ -90,13 +81,13 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.proj = nn.Linear(dim, dim)
 
-    def forward(self, x):  # x: (B, N, D)
+    def forward(self, x):  
         q, k, v = rearrange(
             self.qkv(x),
             'b n (qkv h d) -> qkv b h n d',
             qkv=3, h=self.num_heads, d=self.head_dim
         )
-        out = F.scaled_dot_product_attention(q, k, v)  # (B, h, N, d)
+        out = F.scaled_dot_product_attention(q, k, v)  
         out = rearrange(out, 'b h n d -> b n (h d)')
         return self.proj(out)
 
@@ -128,16 +119,16 @@ class TemporalAttnBlock(nn.Module):
         self.norm = Normalize3D(ch)
         self.attn = Attention(dim=ch, num_heads=num_heads)
         self.proj_out = nn.Conv3d(ch, ch, 1)
-        self.pos_emb = pos_emb  # should map (T,) -> (T, ch)
+        self.pos_emb = pos_emb  
 
     def forward(self, x, temb=None):
         B, C, T, H, W = x.shape
         h = self.norm(x)
-        h = rearrange(h, 'b c t h w -> (b h w) t c')  # (BHW, T, C)
+        h = rearrange(h, 'b c t h w -> (b h w) t c') 
 
         if self.pos_emb is not None:
-            pos = self.pos_emb(torch.arange(T, device=h.device))  # (T, C)
-            pos = pos.unsqueeze(0).expand(h.shape[0], -1, -1)     # (BHW, T, C)
+            pos = self.pos_emb(torch.arange(T, device=h.device))  
+            pos = pos.unsqueeze(0).expand(h.shape[0], -1, -1)     
             h = h + pos
 
         h = self.attn(h)
@@ -147,8 +138,6 @@ class TemporalAttnBlock(nn.Module):
 class CrossAttnBlock3D(nn.Module):
     """
     Cross-attention on context tokens.
-    x:   (B, C, T, H, W)
-    ctx: (B, N, Dctx)
     """
     def __init__(self, ch, ctx_dim, num_heads=4):
         super().__init__()

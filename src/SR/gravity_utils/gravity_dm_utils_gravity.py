@@ -233,8 +233,7 @@ def assert_dm_cond_ok(
 
 def _batchify_single_sample_cond(cond: dict[str, Any]) -> dict[str, Any]:
     """
-    Convert single-sample conditioning returned by build_newton_cond_from_sample(...)
-    into batched conditioning expected by the DM / corrector code.
+    Convert single-sample conditioning into batched conditioning expected by the DM / corrector code.
 
     Unbatched forms:
       vec  : (D,)

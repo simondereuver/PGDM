@@ -49,11 +49,6 @@ class CondAdapter(nn.Module, ABC):
 class HCCondAdapter(CondAdapter):
     """
     Heat-conduction conditioning adapter that preserves existing UNet behavior.
-
-    Important:
-      - vec_to_temb, map_proj2d, and ctx_pos are referenced from UNet and remain
-        owned by UNet attributes for checkpoint compatibility.
-      - This adapter itself owns no trainable parameters.
     """
 
     def __init__(
@@ -125,5 +120,4 @@ class HCCondAdapter(CondAdapter):
 class NSCondAdapter(HCCondAdapter):
     """
     Navier-Stokes conditioning adapter.
-    Functionally identical to HCCondAdapter, but named explicitly for NS use.
     """

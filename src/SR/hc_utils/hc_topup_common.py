@@ -58,10 +58,6 @@ def center_crop_slices(h: int, w: int, crop_h: int, crop_w: int) -> tuple[slice,
     return slice(y0, y0 + crop_h), slice(x0, x0 + crop_w)
 
 def compute_sparse_dt(dt_saved: float, kept_idx: np.ndarray) -> float:
-    """
-    Match old run_heat_sr.py semantics for sparse GT:
-    use the mean temporal gap between kept indices.
-    """
     kept_idx = np.asarray(kept_idx, dtype=np.int64)
     if len(kept_idx) < 2:
         return float(dt_saved)
@@ -90,13 +86,6 @@ def _ensure_flux_faces_tchw(flux4: np.ndarray) -> np.ndarray:
 
 
 def flux4_to_center_qx_qy(flux4: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Assumed face channel order:
-      0 = qx_p
-      1 = qx_m
-      2 = qy_p
-      3 = qy_m
-    """
     flux4 = _ensure_flux_faces_tchw(flux4)
 
     qx = 0.5 * (flux4[:, 0] + flux4[:, 1])
@@ -117,10 +106,6 @@ def _extract_saved_source_profile(params: dict, T: int) -> np.ndarray | None:
 
 
 def _extract_normalized_source_blob(params: dict, H: int, W: int) -> np.ndarray | None:
-    """
-    Prefer exact normalized source blobs. If only blob_mask exists, normalize it
-    so the returned blob matches the solver convention used for source_power.
-    """
     for key in ("_source_blob", "source_blob", "blob_norm"):
         if key in params and params[key] is not None:
             return _ensure_hw(params[key], H, W, key)
@@ -182,7 +167,6 @@ def reconstruct_temperature_from_faces(
 ) -> np.ndarray:
     """
     Reconstruct saved temperature sequence from face fluxes using the same solver helper
-    as in the old NPZ workflow.
 
     Returns:
       T_seq: (T,H,W)
@@ -396,15 +380,11 @@ def make_variant_data(
     kept_idx = np.asarray(kept_idx, dtype=np.int64)
 
     if variant_name == "gt_sparse":
-        # Match old run_heat_sr.py/run_heat.py semantics:
-        # reconstruct T from the sparse kept face-flux sequence itself.
         sparse_flux_4 = _ensure_flux_faces_tchw(seq.flux_real_faces[kept_idx])
         sparse_dt = compute_sparse_dt(float(seq.dt), kept_idx)
 
         source_sparse = None
         if seq.source_seq is not None:
-            # For the current heat setup this is typically constant over time,
-            # so selecting kept frames is consistent enough for sparse reconstruction.
             source_sparse = np.asarray(seq.source_seq[kept_idx], dtype=np.float32)
 
         T_sparse = reconstruct_temperature_from_faces(

@@ -21,13 +21,6 @@ def _broadcast_sigma(sigma: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
 class EDMPrecond(nn.Module, DiffusionInterface):
     """
     Karras/EDM preconditioning wrapper.
-
-    Inner net is trained to output a "denoised residual" which is combined as:
-      x0_hat = c_skip(σ) * x + c_out(σ) * net(c_in(σ)*x, c_noise(σ), cond)
-    Then we convert to eps_hat (your training target):
-      eps_hat = (x - x0_hat) / σ
-
-    This lets you keep eps-pred training but with proper EDM conditioning strength at high σ.
     """
     def __init__(self, net: nn.Module, input_dims: tuple):
         super().__init__()
@@ -40,8 +33,6 @@ class EDMPrecond(nn.Module, DiffusionInterface):
         sigma_scalar: broadcasted (B,1,1,1,1) or compatible with x
         Return EDM coefficients.
         """
-        # These assume data std ~ 1 (since you normalized latents).
-        # If you ever change latent norm drastically, revisit.
         sigma2 = sigma_scalar * sigma_scalar
         denom = torch.sqrt(1.0 + sigma2)
 
@@ -62,27 +53,21 @@ class EDMPrecond(nn.Module, DiffusionInterface):
     def forward(self, x: torch.Tensor, sigma: torch.Tensor, cond: Optional[Dict[str, torch.Tensor]] = None) -> torch.Tensor:
         B = x.shape[0]
 
-        # sigma vector for embedding (B,)  -- MUST be positive
         if sigma.ndim == 0:
             sigma_vec = sigma.expand(B)
         else:
             sigma_vec = sigma.view(B, -1)[:, 0]
 
-        # broadcast sigma to x dims
         sigma_b = _broadcast_sigma(sigma, x)
 
         c_in, c_skip, c_out = self._coeffs(sigma_b)
 
-        # network input (scaled)
         x_in = c_in * x
 
-        # IMPORTANT: pass sigma_vec (>=0) into your UNet (since it expects sigma, not log-sigma)
         model_out = self.net(x_in, sigma_vec, cond=cond)
 
-        # x0 estimate (denoised)
         x0_hat = c_skip * x + c_out * model_out
 
-        # convert to eps prediction
         eps_hat = (x - x0_hat) / sigma_b.clamp_min(1e-12)
         return eps_hat
 

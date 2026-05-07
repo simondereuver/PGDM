@@ -14,9 +14,6 @@ from .ns_dm_utils import (
     adapt_cond_to_model_dims,
 )
 
-# ============================================================
-# Corrector loading and application
-# ============================================================
 
 @dataclass
 class CorrectorBundle:
@@ -44,7 +41,7 @@ def load_corrector_bundle(corrector_ckpt_path: str, device: torch.device) -> Cor
 
 
 def packed_uv_faces_p_bcthw_to_native_canvas(
-    x_packed: torch.Tensor,   # (B,3,T,Hp,Wp)
+    x_packed: torch.Tensor,   
     H: int,
     W: int,
 ) -> torch.Tensor:
@@ -71,8 +68,8 @@ def packed_uv_faces_p_bcthw_to_native_canvas(
 
 
 def native_canvas_to_packed_like(
-    field_native: torch.Tensor,   # (B,3,T,H+1,W+1)
-    like_packed: torch.Tensor,    # (B,3,T,Hp,Wp)
+    field_native: torch.Tensor,   
+    like_packed: torch.Tensor,    
     H: int,
     W: int,
 ) -> torch.Tensor:
@@ -84,13 +81,13 @@ def native_canvas_to_packed_like(
 
 
 def canonicalize_pressure_in_native_canvas(
-    field_native: torch.Tensor,  # (B,3,T,H+1,W+1)
-    obstacle_mask: torch.Tensor, # (B,H,W) bool, True=solid
+    field_native: torch.Tensor,  
+    obstacle_mask: torch.Tensor, 
     H: int,
     W: int,
 ) -> torch.Tensor:
     """
-    Enforce the same pressure convention used in your data path:
+    Enforce the pressure convention:
       - pressure is only meaningful on fluid center cells
       - pressure has zero mean over fluid cells per frame
       - pressure is zero in solid cells
@@ -111,17 +108,15 @@ def canonicalize_pressure_in_native_canvas(
     return out
 
 
-# ============================================================
 # Synthetic generation helpers
-# ============================================================
 
 def generate_synthetic_packed_sequence_pair(
     bundle: DMBundle,
     corrector_bundle: CorrectorBundle,
     *,
     params: dict,
-    mask: np.ndarray,  # (1,H,W) or (H,W)
-    sdf: np.ndarray,   # (1,H,W) or (H,W)
+    mask: np.ndarray,
+    sdf: np.ndarray, 
     steps: int,
     rho: float,
     seed: int,
@@ -189,7 +184,7 @@ def generate_synthetic_packed_sequence_pair(
             cond=cond_dm,
         )
         z_gen_raw = bundle.unnorm_lat(z_gen)
-        x_gen_trans = bundle.vae.decoder(z_gen_raw).float()  # (1,3,T,Hp,Wp)
+        x_gen_trans = bundle.vae.decoder(z_gen_raw).float()  
         x_gen_phys = inverse_transform_tensor(
             x_gen_trans,
             mode=str(bundle.scaler_meta["mode"]).lower(),

@@ -1,7 +1,3 @@
-"""
-Diffusion model interface, here we define how models interact with the diffusion process.
-Loss functions, prediction types, etc.
-"""
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -68,9 +64,6 @@ class DiffusionInterface:
 
 
 def _broadcast_sigma(sigma: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    """
-    sigma: (B,) or scalar (), returns broadcastable (B,1,1,...) like x.
-    """
     B = x.shape[0]
     if sigma.ndim == 0:
         s = sigma.expand(B)

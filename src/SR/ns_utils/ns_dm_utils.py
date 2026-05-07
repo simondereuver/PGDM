@@ -10,9 +10,6 @@ from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 from src.data.ns_dataloader import FieldScaler
 
-# ============================================================
-# DM loading / synthetic generation
-# ============================================================
 
 def _first_present(d: dict, *keys, default=None):
     for k in keys:

@@ -44,8 +44,6 @@ class PotentialCorrectorConfig:
 
 class PotentialCorrector3D(nn.Module):
     """
-    Residual corrector in physical potential space.
-
     Input:
       phi_in_phys   : (B, C, T, H, W)
       cond["maps"]  : (B, Cmap, H, W)
@@ -54,7 +52,6 @@ class PotentialCorrector3D(nn.Module):
     Output:
       phi_corr_phys : (B, C, T, H, W)
 
-    The model predicts delta_phi and returns phi_in + delta_phi.
     """
     def __init__(self, cfg: PotentialCorrectorConfig = PotentialCorrectorConfig()):
         super().__init__()
@@ -82,8 +79,8 @@ class PotentialCorrector3D(nn.Module):
         if "maps" not in cond or "vec" not in cond:
             raise KeyError("cond must contain 'maps' and 'vec'")
 
-        maps = cond["maps"].float()  # (B, Cmap, H, W)
-        vec = cond["vec"].float()    # (B, D)
+        maps = cond["maps"].float() 
+        vec = cond["vec"].float()   
 
         if maps.ndim != 4:
             raise ValueError(f"cond['maps'] must be (B,C,H,W), got {tuple(maps.shape)}")
@@ -94,7 +91,7 @@ class PotentialCorrector3D(nn.Module):
                 f"cond['maps'] spatial mismatch: got {tuple(maps.shape[-2:])}, expected {(H, W)}"
             )
 
-        maps_t = maps.unsqueeze(2).expand(-1, -1, T, -1, -1)  # (B,Cmap,T,H,W)
+        maps_t = maps.unsqueeze(2).expand(-1, -1, T, -1, -1)  
 
         vec_e = self.vec_proj(vec)  # (B,Cvec)
         vec_t = vec_e[:, :, None, None, None].expand(-1, -1, T, H, W)

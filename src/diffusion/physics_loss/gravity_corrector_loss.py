@@ -15,10 +15,6 @@ class GravityCorrectorLossBreakdown:
 
 
 def periodic_laplacian_2d(u: torch.Tensor, dx: float) -> torch.Tensor:
-    """
-    u: (..., H, W)
-    returns discrete periodic 5-point Laplacian with same shape.
-    """
     return (
         torch.roll(u, shifts=+1, dims=-1)
         + torch.roll(u, shifts=-1, dims=-1)
@@ -52,7 +48,7 @@ def make_gravity_corrector_physics_loss(
     return_breakdown: bool = False,
 ):
     """
-    Physics loss for the gravity corrector in PHYSICAL potential space.
+    Physics loss for the gravity corrector in physical potential space.
 
     Inputs:
       phi_corr_phys : (B,1,T,H,W) or (B,T,H,W)
@@ -65,7 +61,7 @@ def make_gravity_corrector_physics_loss(
                 raise ValueError(
                     f"phi_corr_phys must have channel dim 1, got shape={tuple(phi_corr_phys.shape)}"
                 )
-            phi = phi_corr_phys[:, 0].float()  # (B,T,H,W)
+            phi = phi_corr_phys[:, 0].float() 
         elif phi_corr_phys.ndim == 4:
             phi = phi_corr_phys.float()
         else:
@@ -74,7 +70,7 @@ def make_gravity_corrector_physics_loss(
         if rho_gt.ndim == 5:
             if rho_gt.shape[1] != 1:
                 raise ValueError(f"rho_gt must have channel dim 1, got shape={tuple(rho_gt.shape)}")
-            rho = rho_gt[:, 0].float()  # (B,T,H,W)
+            rho = rho_gt[:, 0].float() 
         elif rho_gt.ndim == 4:
             rho = rho_gt.float()
         else:

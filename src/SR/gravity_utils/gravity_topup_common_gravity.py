@@ -15,10 +15,10 @@ from .gravity_dm_utils_gravity import GravityDMBundle
 @dataclass
 class GravitySequenceBundle:
     seq_index: int
-    phi_real: np.ndarray          # (T,H,W)
-    phi_dm: np.ndarray            # (T,H,W)
-    phi_phys: np.ndarray          # (T,H,W)
-    positions: np.ndarray         # (T,2)
+    phi_real: np.ndarray          
+    phi_dm: np.ndarray            
+    phi_phys: np.ndarray          
+    positions: np.ndarray         
     mass: float
     softening: float
     dx: float
@@ -29,9 +29,9 @@ class GravitySequenceBundle:
 @dataclass
 class GravityVariantData:
     name: str
-    phi_seq: np.ndarray           # (T,H,W)
-    positions_seq: np.ndarray     # (T,2)
-    time_coords: np.ndarray       # (T,)
+    phi_seq: np.ndarray           
+    positions_seq: np.ndarray     
+    time_coords: np.ndarray       
     n_gt_timesteps: int
     n_pred_timesteps: int
     total_timesteps: int

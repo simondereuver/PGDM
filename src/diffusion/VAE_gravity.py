@@ -96,11 +96,8 @@ def vae_loss(recon_x, x, mu, logvar, beta: float = 1e-4):
     Returns: (total_loss, recon_loss, kl)
     recon_loss uses mean over batch for stable magnitudes.
     """
-    # Mean squared error over all elements, averaged over batch
     recon_loss = F.mse_loss(recon_x, x, reduction="mean")
 
-    # KL per batch (mean)
-    # KL = 0.5 * sum(exp(logvar) + mu^2 - 1 - logvar)
     kl = 0.5 * torch.mean(torch.exp(logvar) + mu.pow(2) - 1.0 - logvar)
 
     total = recon_loss + beta * kl
@@ -125,7 +122,6 @@ def masked_channelwise_mse(
         raise ValueError(f"Shape mismatch: pred={tuple(pred.shape)} vs target={tuple(target.shape)}")
 
     if valid_mask.ndim == 3:
-        # (C,H,W) -> (1,C,1,H,W)
         mask = valid_mask.unsqueeze(0).unsqueeze(2)
     elif valid_mask.ndim == 5:
         mask = valid_mask
@@ -144,8 +140,8 @@ def masked_channelwise_mse(
             f"valid_mask with shape {tuple(mask.shape)} cannot broadcast to pred shape {tuple(pred.shape)}"
         ) from e
 
-    denom_c = mask.sum(dim=(0, 2, 3, 4)).clamp_min(1.0)  # (C,)
-    mse_c = ((pred - target).pow(2) * mask).sum(dim=(0, 2, 3, 4)) / denom_c  # (C,)
+    denom_c = mask.sum(dim=(0, 2, 3, 4)).clamp_min(1.0) 
+    mse_c = ((pred - target).pow(2) * mask).sum(dim=(0, 2, 3, 4)) / denom_c 
 
     if ch_weights is None:
         loss = mse_c.mean()
