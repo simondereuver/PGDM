@@ -319,9 +319,7 @@ def inverse_fit_single_mass_from_phi_numpy(
     beta: float = 12.0,
     known_mass: float | None = None,
 ) -> dict[str, Any]:
-    """
-    Numpy analogue of the inverse fit used in the corrector code.
-    """
+
     positions_raw = softargmin_positions_from_phi_numpy(
         phi_seq,
         dx=float(dx),

@@ -61,15 +61,11 @@ def load_scaler_from_vae_ckpt(ckpt: dict) -> tuple[FluxScaler, dict]:
       scaler: FluxScaler(mode, scale, eps)
       meta:   dict with fields for logging/saving
 
-    Expected NEW keys (from updated VAE training):
+    Expected keys:
       - flux_scale
       - flux_transform_mode   ("asinh"|"linear"|"std")
       - scale_est_mode        ("std"|"p99")  (optional)
       - flux_scaler_eps       (optional)
-
-    Old checkpoints might contain:
-      - flux_scale
-      - flux_scale_mode       (fallback)
     """
     if "flux_scale" not in ckpt:
         raise KeyError("VAE checkpoint missing 'flux_scale'")
@@ -127,7 +123,7 @@ def main():
     H = W = 128
     T = 32
     B = 4096
-    train_B = 4096  # subset if desired
+    used_B = 4096
 
     # Split config
     TRAIN_FRAC = 0.8
@@ -136,11 +132,11 @@ def main():
 
     LATENT_STATS: dict[str, float] = {}
 
-    # Latent normalization options
+    # Latent normalization
     USE_PER_CHANNEL_NORM = True
     LAT_NORM_BATCHES = 200  # estimate on first N batches from train loader
 
-    # Cond sensitivity probe (helps verify cond affects output)
+    # Cond sensitivity probe
     COND_PROBE_EVERY = 50
     COND_PROBE_BATCH_CAP = 32
 
@@ -154,19 +150,19 @@ def main():
     )
 
     # Optional subset
-    raw_flux = raw_flux[:train_B]
-    params_list = params_list[:train_B]
-    raw_T = raw_T[:train_B]
+    raw_flux = raw_flux[:used_B]
+    params_list = params_list[:used_B]
+    raw_T = raw_T[:used_B]
 
     # Persistent split file
     split_path = os.path.join(
         "data",
         "heat_conduction",
         "splits",
-        f"splits_{H}x{W}_T{T}_B{train_B}_seed{SPLIT_SEED}.npz",
+        f"splits_{H}x{W}_T{T}_B{used_B}_seed{SPLIT_SEED}.npz",
     )
     idx_train, idx_val, idx_test = make_or_load_split_indices(
-        n=train_B,
+        n=used_B,
         train_frac=TRAIN_FRAC,
         val_frac=VAL_FRAC,
         seed=SPLIT_SEED,
@@ -175,7 +171,7 @@ def main():
     print(f"[Split] train={len(idx_train)} val={len(idx_val)} test={len(idx_test)}")
     print(f"[Split] path={split_path}")
 
-    # Load VAE + scaler meta (MUST match VAE training)
+    # Load VAE + scaler meta
     vae_ckpt = "checkpoints/vae/20260409-102728/vae_last.pt"
     assert os.path.exists(vae_ckpt), f"Missing VAE checkpoint: {vae_ckpt}"
     ckpt = torch.load(vae_ckpt, map_location="cpu", weights_only=False)
@@ -194,7 +190,6 @@ def main():
         f"eps={flux_scaler_eps:.1e}"
     )
 
-    # Device / perf knobs
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Using device:", device)
     print("num gpu available:", torch.cuda.device_count())
@@ -219,7 +214,6 @@ def main():
     batch_size = 8
     num_workers = 0 if os.name == "nt" else 8 # windows = 0, else 8 for linux
 
-    #LDMDataset applies scaler.forward_np() (asinh/linear/std)
     base_ds = LDMDataset(
         raw_flux=raw_flux,
         raw_T=raw_T,
@@ -286,7 +280,7 @@ def main():
     )
 
     # UNet in latent space
-    H_lat = H // 4  # VAE downsamples twice: 128 -> 64 -> 32
+    H_lat = H // 4
     W_lat = W // 4
     temb_ch = 512
     sig_embed = SigmaEmbedderSinCos(temb_ch)
@@ -316,7 +310,7 @@ def main():
     SIGMA_MAX = 10.0
     schedule = ScheduleLogLinear(N=1000, sigma_min=SIGMA_MIN, sigma_max=SIGMA_MAX)
 
-    # Preprocess: encode x0 -> latent z (on the fly) + normalize
+    # Preprocess: encode x0 -> latent z + normalize
     def preprocess_batch(batch, device_):
         x0_flux_trans, cond, raw_T = batch
 
@@ -335,7 +329,6 @@ def main():
         else:
             z = (z_raw - latent_mean) / latent_std
 
-        # Logging: normalized latent std
         LATENT_STATS["z_std_n"] = float(z.std().detach().cpu())
 
         return z, cond, raw_T
@@ -348,12 +341,11 @@ def main():
 
     physics_fn = make_hc_physics_loss(
     flux_scale=flux_scale,
-    #flux_transform_mode="asinh",   # e.g. "asinh"
-    #flux_scaler_eps=1e-12,
+
     dx=1.0,
-    dt_saved=dt_saved,                         # from your data generation
-    save_every=save_every,                     # from your data generation
-    w_pde=0.0,                                # set 0 if save_every > 1
+    dt_saved=dt_saved,
+    save_every=save_every,
+    w_pde=0.0,
     w_fourier=1.0,
     w_bc=1e-2,
     w_smooth=0.0,
@@ -362,7 +354,6 @@ def main():
     loss_cfg = LossConfig(w_data=1.0, w_physics=0.1)
     physics_name = "none"
 
-    # Logging
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = os.path.join("runs", "dm", run_id)
     os.makedirs(log_dir, exist_ok=True)
@@ -371,7 +362,7 @@ def main():
     writer.add_text(
         "hparams",
         (
-            f"H={H}, W={W}, T={T}, B={B}, train_B={train_B}, "
+            f"H={H}, W={W}, T={T}, B={B}, used_B={used_B}, "
             f"split=({len(idx_train)}/{len(idx_val)}/{len(idx_test)}), seed={SPLIT_SEED}, "
             f"batch_size={batch_size}, num_workers={num_workers}, "
             f"flux_scale={flux_scale:.6e}, transform_mode={flux_transform_mode}, eps={flux_scaler_eps:.1e}, "
@@ -386,7 +377,6 @@ def main():
     steps_per_epoch = len(train_dl)
     batch_seen = 0
 
-    #loss_cfg.w_physics = 0.0
     writer.add_scalar("train/w_physics", loss_cfg.w_physics, 0)
     # Training loop
     loop = training_loop_hc(
@@ -411,7 +401,7 @@ def main():
             writer.add_scalar("train/loss_x0_aux", float(st.x0_aux.detach().cpu()), st.global_step)
             writer.add_scalar("latent/z_std_n", LATENT_STATS.get("z_std_n", 0.0), st.global_step)
 
-            #Conditioning sensitivity probe, check if conditioning is affecting output
+            #Conditioning sensitivity probe
             if (
                 COND_PROBE_EVERY > 0
                 and isinstance(st.cond, dict)
@@ -445,14 +435,12 @@ def main():
                 # log sigma batch stats
                 sb = metrics["sigma_batch"]
 
-                # per-bin logs + prints
                 print(
                     f"[COND PROBE step={st.global_step}] "
                     f"sigma(min/p50/max)={sb['min']:.3e}/{sb['p50']:.3e}/{sb['max']:.3e}"
                 )
 
                 for bin_name, m in metrics["bins"].items():
-                    # print EXACTLY your labels
                     print(
                         f"  [{bin_name}] eval_b={int(m['eval_b'])} "
                         f"sigma(mean|min|max)={m['sigma_mean']:.3e}|{m['sigma_min']:.3e}|{m['sigma_max']:.3e} | "
@@ -470,7 +458,6 @@ def main():
     finally:
         writer.close()
 
-    # Save DM checkpoint (include scaler + split + latent norm)
     os.makedirs("checkpoints", exist_ok=True)
     ckpt_out = f"checkpoints/unet3d_latent_lat64_phys={physics_name}_{run_id}.pt"
 
@@ -487,7 +474,7 @@ def main():
                 "seed": SPLIT_SEED,
                 "train_frac": TRAIN_FRAC,
                 "val_frac": VAL_FRAC,
-                "n": train_B,
+                "n": used_B,
             },
             "H": int(H),
             "W": int(W),

@@ -42,11 +42,6 @@ EVAL_METRICS = [
 ]
 
 
-# -----------------------------------------------------------------------------
-# Generic helpers
-# -----------------------------------------------------------------------------
-
-
 def parse_int_list(text: str) -> list[int]:
     vals = []
     for s in str(text).split(","):
@@ -188,16 +183,12 @@ def select_indices(indices: np.ndarray, num_seq: int, seq_offset: int) -> np.nda
     return indices[seq_offset: seq_offset + num_seq]
 
 
-# -----------------------------------------------------------------------------
-# NS-specific helpers
-# -----------------------------------------------------------------------------
-
-
 def as_field_tensor(seq_tchw: np.ndarray, device: torch.device) -> torch.Tensor:
     x = np.array(seq_tchw, dtype=np.float32, copy=True)
     if x.ndim != 4 or x.shape[1] != 3:
         raise ValueError(f"Expected seq (T,3,Hp,Wp), got {x.shape}")
     return torch.from_numpy(x).permute(1, 0, 2, 3).unsqueeze(0).to(device).float()
+
 
 def build_eval_cond(
     *,
@@ -289,10 +280,6 @@ def physics_loss_like_metrics(
     inflow_map_channel: int = 4,
     obs_margin_cells: float = 1.5,
 ) -> dict[str, float]:
-    """
-    Same spirit as compute_ns_physics_terms(...), but aligned with your current
-    build_cond_from_params_ns channel order, where inflow_profile is channel 4.
-    """
     field_phys = field_phys.float()
 
     raw_mask = cond["raw_mask"].float()
@@ -356,7 +343,6 @@ def physics_loss_like_metrics(
     else:
         loss_mom = field_phys.new_zeros(())
 
-    # IMPORTANT: inflow profile is channel 4 in build_cond_from_params_ns
     inflow_profile = maps[:, int(inflow_map_channel), :, 0].clone()
     if inflow_profile.shape[1] >= 1:
         inflow_profile[:, 0] = 0.0
@@ -403,11 +389,6 @@ def physics_loss_like_metrics(
         "loss_p_gauge": float(loss_p_gauge.item()),
         "loss_p_solid": float(loss_p_solid.item()),
     }
-
-
-# -----------------------------------------------------------------------------
-# Main
-# -----------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -500,9 +481,9 @@ def main() -> None:
         real_idx = int(real_idx)
 
         params = params_list[real_idx]
-        gt_packed = np.asarray(raw_x[real_idx], dtype=np.float32)        # (T,3,Hp,Wp)
-        mask_1hw = np.asarray(raw_mask[real_idx], dtype=np.float32)      # (1,H,W)
-        sdf_1hw = np.asarray(raw_sdf[real_idx], dtype=np.float32)        # (1,H,W)
+        gt_packed = np.asarray(raw_x[real_idx], dtype=np.float32)
+        mask_1hw = np.asarray(raw_mask[real_idx], dtype=np.float32)
+        sdf_1hw = np.asarray(raw_sdf[real_idx], dtype=np.float32)
 
         H = int(dm_bundle.H)
         W = int(dm_bundle.W)
@@ -684,16 +665,6 @@ def main() -> None:
         "physdm": {k: summarize(v) for k, v in phys_store.items()},
         "gt_physics": {k: summarize(v) for k, v in gt_store.items()},
         "improvements": improvements,
-        "notes": {
-            "representation": "uv_faces_p packed MAC field on shared canvas",
-            "similarity_metric": "masked MSE on valid packed entries (padding excluded)",
-            "physics_loss_like_metrics": "aligned to your solver/corrector conventions",
-            "important_detail": (
-                "I did not call compute_ns_physics_terms directly for BC metrics because "
-                "your pasted build_cond_from_params_ns puts inflow_profile at map channel 4, "
-                "while compute_ns_physics_terms reads channel 2."
-            ),
-        },
     }
 
     summary_path = os.path.join(args.out_dir, "summary.json")

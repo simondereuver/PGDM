@@ -87,10 +87,10 @@ def compute_phi_scale_from_indices(
     seed: int = 0,
 ) -> float:
     """
-    Estimate one global scale from the TRAIN split only.
+    Estimate one global scale from the train split.
 
     mode:
-      - "std": exact global std over all train elements (streaming)
+      - "std": exact global std over all train elements
       - "p99": 99th percentile of |phi| using random sampling
     """
     mode = str(mode).lower()
@@ -236,11 +236,11 @@ class GravityVAESequenceDatasetScaled(Dataset):
         return int(self.raw_maps.shape[0])
 
     def __getitem__(self, idx):
-        x_raw = np.array(self.raw_maps[idx], dtype=np.float32, copy=True)          # (T,1,H,W)
-        pos = np.array(self.raw_positions[idx], dtype=np.float32, copy=True)       # (T,2)
+        x_raw = np.array(self.raw_maps[idx], dtype=np.float32, copy=True)
+        pos = np.array(self.raw_positions[idx], dtype=np.float32, copy=True)
 
-        x_scaled = self.scaler.forward_np(x_raw)                                   # (T,1,H,W)
-        x = torch.from_numpy(x_scaled).permute(1, 0, 2, 3).float()                # (1,T,H,W)
+        x_scaled = self.scaler.forward_np(x_raw)
+        x = torch.from_numpy(x_scaled).permute(1, 0, 2, 3).float()
         positions_gt = torch.from_numpy(pos).float()
 
         return x, positions_gt
@@ -540,7 +540,7 @@ def main():
     H = W = 128
     T = 32
     B = 4096
-    train_B = 4096
+    used_B = 4096
 
     batch_size = 8
     num_workers = 0 if os.name == "nt" else 8
@@ -566,7 +566,6 @@ def main():
     SPLIT_SEED = 42
     DATASET_TAG = CACHE_VERSION
 
-    # New scaler config
     PHI_SCALE_EST_MODE = "p99"     # "std" or "p99"
     PHI_TRANSFORM_MODE = "asinh"   # "asinh" or "linear"/"std"
     PHI_SCALE_SAMPLE_N = 2_000_000
@@ -582,18 +581,18 @@ def main():
         generation_chunk_size=32,
     )
 
-    raw_maps = raw_maps[:train_B]
-    raw_positions = raw_positions[:train_B]
-    params_list = params_list[:train_B]
+    raw_maps = raw_maps[:used_B]
+    raw_positions = raw_positions[:used_B]
+    params_list = params_list[:used_B]
 
     split_path = os.path.join(
         "data",
         "gravity_newton",
         "splits",
-        f"single_mass_splits_{DATASET_TAG}_{H}x{W}_T{T}_B{train_B}_seed{SPLIT_SEED}.npz",
+        f"single_mass_splits_{DATASET_TAG}_{H}x{W}_T{T}_B{used_B}_seed{SPLIT_SEED}.npz",
     )
     idx_train, idx_val, idx_test = make_or_load_split_indices(
-        n=train_B,
+        n=used_B,
         train_frac=TRAIN_FRAC,
         val_frac=VAL_FRAC,
         seed=SPLIT_SEED,
@@ -712,7 +711,7 @@ def main():
     writer.add_text(
         "hparams",
         (
-            f"cache_version={DATASET_TAG}, H={H}, W={W}, T={T}, B={B}, train_B={train_B}, "
+            f"cache_version={DATASET_TAG}, H={H}, W={W}, T={T}, B={B}, used_B={used_B}, "
             f"split=({len(idx_train)}/{len(idx_val)}/{len(idx_test)}), seed={SPLIT_SEED}, "
             f"batch_size={batch_size}, num_workers={num_workers}, "
             f"latent_dim={latent_dim}, base_ch={base_ch}, num_downsamples={num_downsamples}, "
@@ -746,18 +745,17 @@ def main():
             n_train = 0
 
             for x, positions_gt in train_dl:
-                x = x.to(device, non_blocking=True)                   # scaled space
+                x = x.to(device, non_blocking=True)
                 positions_gt = positions_gt.to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
 
                 with amp_ctx(device):
-                    recon, mu, logvar = vae(x)                        # scaled space
+                    recon, mu, logvar = vae(x)
                     base_total, recon_loss, kl = vae_loss(
                         recon, x, mu, logvar, beta=float(beta_now)
                     )
 
-                # Physical-space auxiliary losses
                 recon_phys = to_phys_phi(recon.float(), scaler)
                 x_phys = to_phys_phi(x.float(), scaler)
 
@@ -885,7 +883,7 @@ def main():
                     "seed": SPLIT_SEED,
                     "train_frac": TRAIN_FRAC,
                     "val_frac": VAL_FRAC,
-                    "n": train_B,
+                    "n": used_B,
                 },
                 "H": int(H),
                 "W": int(W),

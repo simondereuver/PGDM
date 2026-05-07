@@ -32,7 +32,7 @@ def render_single_mass_potential_numpy(
 
     ys = np.arange(H, dtype=np.float32) * float(dx)
     xs = np.arange(W, dtype=np.float32) * float(dx)
-    y_grid, x_grid = np.meshgrid(ys, xs, indexing="ij")  # (H,W), (H,W)
+    y_grid, x_grid = np.meshgrid(ys, xs, indexing="ij")
 
     phi = np.zeros((T, H, W), dtype=np.float32)
     eps2 = float(max(softening, 0.0)) ** 2

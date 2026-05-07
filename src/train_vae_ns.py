@@ -1,30 +1,4 @@
 # src/train_vae_ns.py
-"""
-Navier-Stokes VAE training for the active DM representation.
-
-Expected dataset:
-- src/data/ns_dataloader.py provides:
-    load_or_generate_ns_data(...)
-    NSVAEDataset
-    FieldScaler
-    compute_channel_scales
-
-raw_x:
-- uv_faces_p mode: (B,T,3,Hp,Wp) float32
-
-Key features:
-1) Separate scale estimation ("std"|"p99") from transform ("asinh"|"linear"/"std")
-2) Sample-based stats in physical units AND in transformed space (exactly what VAE sees)
-3) Uses Subset indices (no copying huge arrays)
-4) AMP + TensorBoard + checkpoint with scaler metadata
-5) Demo reconstruction reported in transformed AND physical units (inverse transform)
-
-Active-field contract:
-- Tensor uses packed MAC u-face, v-face, and cell-centered pressure on a shared canvas.
-- Coarse training frames are derived in the loader from solver observations
-    using [:, :-1], so raw_x has exactly T frames.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -52,7 +26,6 @@ from src.data.ns_face_packing import (
 from src.diffusion.VAE import VAE3D, masked_vae_loss
 
 
-# Performance knobs
 torch.backends.cudnn.benchmark = True
 if torch.cuda.is_available():
     try:
@@ -62,11 +35,7 @@ if torch.cuda.is_available():
         pass
 torch.set_float32_matmul_precision("high")
 
-
-# -------------------------
-# Stats helpers (sample-based)
-# -------------------------
-
+# Stats helpers
 def _sample_indices_5d(shape, sample_n: int, seed: int):
     # shape: (B,T,C,H,W)
     B, T, C, H, W = shape
@@ -182,7 +151,7 @@ def sample_field_stats_transformed(
 
 def sample_channel_stats_transformed(
     name: str,
-    x: np.ndarray,           # (B,T,C,H,W)
+    x: np.ndarray,
     scaler: FieldScaler,
     channel_names: list[str],
     sample_n_per_channel: int = 300_000,
@@ -300,7 +269,7 @@ def inverse_batch_to_physical(
     """
     x_tchw = x_cthw.permute(0, 2, 1, 3, 4).detach().cpu().numpy()
     out = [scaler.inverse_np(x_tchw[i]) for i in range(x_tchw.shape[0])]
-    arr = np.stack(out, axis=0)  # (B,T,C,H,W)
+    arr = np.stack(out, axis=0)
     return torch.from_numpy(arr).permute(0, 2, 1, 3, 4).to(device=x_cthw.device, dtype=x_cthw.dtype)
 
 def make_loader_from_indices(
@@ -375,9 +344,7 @@ def main():
 
     stage_print("[Start] VAE training script starting")
 
-    # -------------------
     # Config
-    # -------------------
     H = int(args.H)
     W = int(args.W)
     T = int(args.T)
@@ -418,9 +385,6 @@ def main():
     expected_C = 3
     data_tag = "uv_faces_p_packed"
 
-    # -------------------
-    # Load / generate data
-    # -------------------
     stage_print("[Stage] Loading or generating data")
     raw_x, raw_mask, raw_sdf, params_list = load_or_generate_ns_data(
         B=B, T=T, H=H, W=W,
@@ -444,15 +408,12 @@ def main():
     assert raw_x.dtype == np.float32, f"expected float32, got {raw_x.dtype}"
     stage_print(f"[Stage] Data ready: raw_x shape={raw_x.shape}, dtype={raw_x.dtype}")
 
-    # -------------------
     # Scaling config (per-channel)
-    # -------------------
     stage_print("[Stage] Computing scaling statistics")
     scales = compute_channel_scales(raw_x, mode=SCALE_EST_MODE).astype(np.float32)
 
-    # Recompute pressure scale using fluid-only values from the native center patch.
-    p_native = raw_x[:, :, 2, :H, :W]   # (B,T,H,W)
-    fluid = (~raw_mask[:, 0].astype(bool))[:, None, :, :]  # (B,1,H,W), broadcast over T
+    p_native = raw_x[:, :, 2, :H, :W]
+    fluid = (~raw_mask[:, 0].astype(bool))[:, None, :, :]
     p_fluid = p_native[fluid.repeat(T, axis=1)]
 
     if p_fluid.size == 0:
@@ -468,9 +429,8 @@ def main():
     scales[2] = max(p_scale, 1e-8)
     scaler = FieldScaler(mode=FIELD_TRANSFORM_MODE, scale=scales, eps=1e-12)
 
-    # -------------------
-    # Stats (raw + transformed)
-    # -------------------
+
+    # Stats (raw and transformed)
     stage_print("[Stage] Printing data stats in physical units")
     sample_field_stats(
         f"raw_{data_tag} (physical units)",
@@ -502,9 +462,7 @@ def main():
         seed=2,
     )
 
-    # -------------------
-    # Deterministic split (indices only)
-    # -------------------
+    # Deterministic split (indices)
     rng = np.random.default_rng(SPLIT_SEED)
     perm = rng.permutation(B)
     n_train = int(B * TRAIN_FRAC)
@@ -516,9 +474,6 @@ def main():
 
     stage_print(f"[Stage] Split complete: train={len(idx_train)} val={len(idx_val)} test={len(idx_test)}")
 
-    # -------------------
-    # Dataset / DataLoader (VAE-only!)
-    # -------------------
     stage_print("[Stage] Building dataset and dataloaders")
     base_ds = NSVAEDataset(
         raw_x=raw_x,
@@ -534,9 +489,8 @@ def main():
     val_ds, val_dl = make_loader_from_indices(base_ds, idx_val, batch_size, num_workers, False, False)
     test_ds, test_dl = make_loader_from_indices(base_ds, idx_test, batch_size, num_workers, False, False)
 
-    # -------------------
+
     # Model / optimizer
-    # -------------------
     stage_print("[Stage] Initializing model and optimizer")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vae = VAE3D(
@@ -556,9 +510,6 @@ def main():
     use_cuda_amp = (device.type == "cuda")
     grad_scaler = GradScaler("cuda", enabled=use_cuda_amp)
 
-    # -------------------
-    # Logging / checkpoints
-    # -------------------
     stage_print("[Stage] Setting up logging and checkpoint directories")
     run_id = str(args.run_id).strip() if str(args.run_id).strip() else datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = os.path.join("runs", "vae_ns", run_id)
@@ -580,9 +531,7 @@ def main():
         ),
     )
 
-    # -------------------
     # Train / Val / Test
-    # -------------------
     try:
         stage_print("[Stage] Starting training loop")
         for epoch in range(1, epochs + 1):
@@ -655,7 +604,7 @@ def main():
             avg_train = epoch_loss / max(1, len(train_dl))
             writer.add_scalar("train/epoch_loss", avg_train, epoch)
 
-            # ---- Validation ----
+            #Validation
             stage_print(f"[Epoch {epoch}] Validation started")
             vae.eval()
             with torch.no_grad():
@@ -727,7 +676,7 @@ def main():
                 else:
                     print(f"Epoch {epoch}: train_loss={avg_train:.6f} | val skipped")
 
-        # ---- Final test ----
+        #Final test
             stage_print("[Stage] Running final test evaluation")
         vae.eval()
         with torch.no_grad():
@@ -805,7 +754,6 @@ def main():
             else:
                 print("[Test] skipped (no samples)")
 
-        # ---- Test audit report (transformed + physical units) ----
         stage_print("[Stage] Running test audit metrics")
         audit = {
             "checkpoint": ckpt_path if "ckpt_path" in locals() else "",
@@ -847,7 +795,6 @@ def main():
                 mask_t = _expand_valid_mask_like(x0, valid_mask)
                 denom_t = mask_t.sum(dim=(0, 2, 3, 4)).clamp_min(1.0)
 
-                # transformed-space per-channel reconstruction MSE
                 mse_t = (((recon - x0).pow(2)) * mask_t).sum(dim=(0, 2, 3, 4)) / denom_t
                 sum_recon_t += mse_t.detach().cpu().numpy()
 
@@ -861,7 +808,6 @@ def main():
                 sum_grad_t += grad_c_t.detach().cpu().numpy()
                 sum_lap_t += lap_c_t.detach().cpu().numpy()
 
-                # physical-space metrics
                 x0_p = inverse_batch_to_physical(x0, scaler)
                 recon_p = inverse_batch_to_physical(recon, scaler)
 
@@ -878,7 +824,6 @@ def main():
                 sum_grad_p += grad_c_p.detach().cpu().numpy()
                 sum_lap_p += lap_c_p.detach().cpu().numpy()
 
-                # variance retention and gradient-energy retention in physical units
                 m = mask_t
                 mu_x = (x0_p * m).sum(dim=(0, 2, 3, 4)) / m.sum(dim=(0, 2, 3, 4)).clamp_min(1.0)
                 var_x = (((x0_p - mu_x[None, :, None, None, None]).pow(2)) * m).sum(dim=(0, 2, 3, 4)) / m.sum(dim=(0, 2, 3, 4)).clamp_min(1.0)
@@ -955,7 +900,6 @@ def main():
             json.dump(audit, f, indent=2)
         stage_print(f"[Audit] saved: {audit_path}")
 
-        # Save checkpoint
         stage_print("[Stage] Saving checkpoint")
         ckpt_path = os.path.join(ckpt_dir, "vae_ns_last.pt")
         torch.save(
@@ -1000,25 +944,20 @@ def main():
     finally:
         writer.close()
 
-    # -------------------
-    # Demo reconstruction (1 sample): report transformed + physical
-    # -------------------
+    # Demo reconstruction
     stage_print("[Stage] Running demo reconstruction")
     vae.eval()
     with torch.no_grad():
         demo_idx = int(idx_test[0]) if len(idx_test) > 0 else 0
 
-        # GT representation in physical units: (T,C,Hc,Wc)
         f_phys = raw_x[demo_idx].astype(np.float32)
 
-        # Transform exactly as dataset
-        f_trans = scaler.forward_np(f_phys)  # (T,C,Hc,Wc)
+        f_trans = scaler.forward_np(f_phys)
         x0 = torch.from_numpy(f_trans).permute(1, 0, 2, 3).unsqueeze(0).float().to(device)  # (1,C,T,Hc,Wc)
 
         recon, _, _ = vae(x0)
         recon_trans = recon.detach().cpu().numpy()[0].transpose(1, 0, 2, 3).astype(np.float32)  # (T,C,Hc,Wc)
 
-        # Invert transform to physical units
         recon_phys = scaler.inverse_np(recon_trans)
 
         print(f"\n[Demo] idx={demo_idx}")

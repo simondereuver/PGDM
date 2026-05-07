@@ -28,11 +28,6 @@ EVAL_METRICS = [
 ]
 
 
-# -----------------------------------------------------------------------------
-# Generic helpers
-# -----------------------------------------------------------------------------
-
-
 def parse_int_list(text: str) -> list[int]:
     vals = []
     for s in str(text).split(","):
@@ -166,11 +161,6 @@ def select_indices(indices: np.ndarray, num_seq: int, seq_offset: int) -> np.nda
     if num_seq <= 0:
         return indices[seq_offset:]
     return indices[seq_offset: seq_offset + num_seq]
-
-
-# -----------------------------------------------------------------------------
-# Heat-specific helpers
-# -----------------------------------------------------------------------------
 
 
 def _ensure_hw(arr: np.ndarray, H: int, W: int, name: str) -> np.ndarray:
@@ -361,11 +351,6 @@ def fourier_residual_metrics(
         "fourier_l1": float(np.mean(np.abs(mag))),
         "fourier_rmse": float(np.sqrt(np.mean(mag ** 2))),
     }
-
-
-# -----------------------------------------------------------------------------
-# Main
-# -----------------------------------------------------------------------------
 
 
 def main() -> None:
