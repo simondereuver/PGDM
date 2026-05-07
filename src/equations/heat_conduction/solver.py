@@ -280,14 +280,31 @@ def reconstruct_from_flux_faces(
     bc: str = "neumann",
 ) -> np.ndarray:
     """
-    Reconstruct temperature using face fluxes (exact stencil match).
+    Reconstruct temperature using face fluxes.
 
-    flux_faces: (T, 4, Ny, Nx) or (B, T, 4, Ny, Nx) with [qx_p, qx_m, qy_p, qy_m]
-    T0: (Ny, Nx)
+    flux_faces:
+      - (T, 4, Ny, Nx) or
+      - (B, T, 4, Ny, Nx)
+      channels = [qx_p, qx_m, qy_p, qy_m]
 
-    Returns: (B,T,3,Ny,Nx) or (T,3,Ny,Nx) if no batch.
+    T0:
+      - (Ny, Nx) or
+      - (B, Ny, Nx)
+
+    source accepted shapes:
+      - (Ny, Nx)                  constant in time, non-batch
+      - (T, Ny, Nx)               time-varying, non-batch
+      - (B, Ny, Nx)               constant in time, batched
+      - (B, T, Ny, Nx)            time-varying, batched
+      - (1, Ny, Nx)               one frame, broadcast over T
+      - (B, 1, Ny, Nx)            one frame per batch, broadcast over T
+
+    Returns:
+      - (T, 3, Ny, Nx) if input was non-batch
+      - (B, T, 3, Ny, Nx) if input was batched
     """
     has_batch = flux_faces.ndim == 5
+
     if not has_batch:
         flux_faces = flux_faces[None, ...]
         T0 = T0[None, ...]
@@ -340,11 +357,10 @@ def reconstruct_from_flux_faces(
 
     Iy = slice(1, -1)
     Ix = slice(1, -1)
-
+    
     for b in range(B):
         T_prev = T0[b].astype(np.float32).copy()
         T_prev2 = T_prev.copy()
-
         for t in range(T):
             qx_p = flux_faces[b, t, 0]
             qx_m = flux_faces[b, t, 1]
@@ -354,9 +370,7 @@ def reconstruct_from_flux_faces(
             div_q = np.zeros_like(T_prev)
             div_q[Iy, Ix] = -(qx_p[Iy, Ix] - qx_m[Iy, Ix] + qy_p[Iy, Ix] - qy_m[Iy, Ix]) / dx
 
-            s = 0.0
-            if source is not None:
-                s = source[b, t]
+            s = 0.0 if source_bt is None else source_bt[b, t]
 
             T_new = T_prev + dt * (div_q + s)
 
@@ -374,7 +388,7 @@ def reconstruct_from_flux_faces(
                 T_ddot = np.zeros_like(T_new)
             else:
                 T_dot = (T_new - T_prev) / dt
-                T_ddot = (T_new - 2 * T_prev + T_prev2) / (dt ** 2)
+                T_ddot = (T_new - 2.0 * T_prev + T_prev2) / (dt ** 2)
 
             out[b, t, 0] = T_new
             out[b, t, 1] = T_dot
@@ -383,4 +397,4 @@ def reconstruct_from_flux_faces(
             T_prev2[:] = T_prev
             T_prev[:] = T_new
 
-    return out[0] if not has_batch else out
+    return out if has_batch else out[0]

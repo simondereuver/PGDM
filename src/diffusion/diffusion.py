@@ -68,6 +68,11 @@ class ScheduleLogLinear(Schedule):
 def generate_train_sample(batch, schedule: Schedule):
     if isinstance(batch, (tuple, list)) and len(batch) == 2:
         x0, cond = batch
+    elif isinstance(batch, (tuple, list)) and len(batch) == 3:
+        x0, cond, raw_T = batch
+        sigma = schedule.sample_batch(x0)
+        eps = torch.randn_like(x0)
+        return x0, sigma, eps, cond, raw_T
     else:
         x0, cond = batch, None
 
@@ -75,8 +80,23 @@ def generate_train_sample(batch, schedule: Schedule):
     eps = torch.randn_like(x0)
     return x0, sigma, eps, cond
 
+def make_latent_norm_fns(per_channel, mean_c, std_c, device: torch.device):
+    if per_channel:
+        # mean_c/std_c may be numpy arrays (pickle) or lists; convert robustly
+        mean_c_t = torch.as_tensor(mean_c, dtype=torch.float32, device=device)
+        std_c_t = torch.as_tensor(std_c, dtype=torch.float32, device=device).clamp_min(1e-6)
+
+        def norm(z_raw: torch.Tensor) -> torch.Tensor:
+            view = (1, -1) + (1,) * (z_raw.ndim - 2)  # (1,C,1,1,1)
+            return (z_raw - mean_c_t.view(view)) / std_c_t.view(view)
+
+        def unnorm(z_n: torch.Tensor) -> torch.Tensor:
+            view = (1, -1) + (1,) * (z_n.ndim - 2)
+            return z_n * std_c_t.view(view) + mean_c_t.view(view)
+
+        return norm, unnorm, "per_channel"
 # Model methods
-def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e-3,
+def training_loop_hc(loader, model, vae, schedule, accelerator=None, epochs=10000, lr=1e-3,
                   preprocess_batch=None, loss_cfg=None, physics_loss_fn=None,
                   x0_aux_weight: float = 0.0,
                   channel_weights: Optional[torch.Tensor] = None,
@@ -103,7 +123,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
 
     global_step = 0
     printed_debug_shapes = False
-    for _ in (pbar := tqdm(range(epochs), desc="Training DM model")):
+    for epoch in (pbar := tqdm(range(epochs), desc="Training DM model")):
         for batch in loader:
             if preprocess_batch is not None:
                 batch = preprocess_batch(batch, accelerator.device)
@@ -111,7 +131,7 @@ def training_loop(loader, model, schedule, accelerator=None, epochs=10000, lr=1e
 
             with accelerator.accumulate(model):
                 optimizer.zero_grad(set_to_none=True)
-                x0, sigma_vec, eps, cond = generate_train_sample(batch, schedule)
+                x0, sigma_vec, eps, cond, raw_T = generate_train_sample(batch, schedule)
 
                 # broadcast sigma to x shape
                 sigma_b = sigma_vec
