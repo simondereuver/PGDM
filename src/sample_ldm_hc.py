@@ -13,6 +13,7 @@ from src.data.hc_dataloader import load_or_generate_heat_flux, LDMDataset, colla
 from src.data.scaling import FluxScaler
 from src.diffusion.VAE import VAE3D
 from src.diffusion.model_unet import Unet
+from src.diffusion.conditioning import HCCondAdapter
 from src.diffusion.edm_precond import EDMPrecond
 from src.diffusion.embeddings import SigmaEmbedderSinCos
 from src.diffusion.diffusion import edm_heun_sampler
@@ -279,6 +280,8 @@ def main():
         num_res_blocks=2,
         dropout=0.1,
         cond_map_channels=8,
+        # FIX: Unet now requires an explicit conditioning adapter class.
+        cond_adapter_cls=HCCondAdapter,
     ).to(device)
     edm_input_dims = tuple(dm.get("edm", {}).get("input_dims", (64, args.T, H_lat, W_lat)))
     model = EDMPrecond(net=unet, input_dims=edm_input_dims).to(device)
@@ -293,8 +296,7 @@ def main():
     sigma_min = float(dm["schedule"]["sigma_min"])
     sigma_max = float(dm["schedule"]["sigma_max"])
     sigmas_gen = karras_sigmas(sigma_min=sigma_min, sigma_max=sigma_max, steps=int(args.steps), rho=float(args.rho), device=device)
-
-    dt_saved = float(params_list[0].get("dt_saved", 1.0))
+    # FIX: keep schedule metadata consistent with the checkpoint values.
 
     manifest = {"items": []}
 
@@ -308,6 +310,8 @@ def main():
         return x0_flux_trans, cond
 
     for j, idx in enumerate(pick):
+        # FIX: dt_saved must come from the selected sample, not params_list[0].
+        dt_saved = float(params_list[idx].get("dt_saved", 1.0))
         x0_flux_trans, cond = get_one(idx)
 
         # encode GT to latent (raw) then normalize (what UNet was trained on)
@@ -364,8 +368,9 @@ def main():
             rho=float(args.rho),
         )
         print("[save]", os.path.join(args.out_dir, out_gen))
+        # FIX: manifest should store the real sigma_max used during sampling.
         manifest["items"].append(
-            {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(2.0)}
+            {"npz": out_gen, "real_index": int(idx), "dt_saved": float(dt_saved), "mode": "gen", "sigma_max": float(sigma_max)}
         )
 
         #

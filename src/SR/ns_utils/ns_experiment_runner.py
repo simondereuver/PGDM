@@ -6,7 +6,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
+<<<<<<< HEAD
 import torch
+=======
+>>>>>>> origin
 
 from ..common_utils.csv_utils import append_csv_row, default_equations_csv_path
 from ..common_utils.experiment_utils import (
@@ -16,11 +19,18 @@ from ..common_utils.experiment_utils import (
     select_split_sequence_indices,
     subsample_xy,
 )
+<<<<<<< HEAD
 from ..common_utils.recovery_utils import expected_terms_from_equation
+=======
+>>>>>>> origin
 from ..common_utils.frame_selection import (
     FrameSelectionSpec,
     build_frame_selection_specs,
     get_removed_from_kept,
+<<<<<<< HEAD
+=======
+    get_uniform_kept_frame_indices,
+>>>>>>> origin
     parse_int_list,
     parse_keep_n_real_list,
     parse_remove_every_list,
@@ -49,6 +59,10 @@ class NSCommonArgs:
     seeds: str
     remove_every_list: str
     keep_n_real_list: str
+<<<<<<< HEAD
+=======
+    keep_n_real_policy: str
+>>>>>>> origin
     budget_mode: str
     crop_h: int
     crop_w: int
@@ -86,6 +100,16 @@ def add_ns_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
     parser.add_argument("--seeds", type=str, default="0,1,2")
     parser.add_argument("--remove-every-list", type=str, default="")
     parser.add_argument("--keep-n-real-list", type=str, default="")
+<<<<<<< HEAD
+=======
+    parser.add_argument(
+        "--keep-n-real-policy",
+        type=str,
+        default="interior_uniform",
+        choices=["interior_uniform", "full_range_uniform"],
+        help="Policy used to pick kept frames when --keep-n-real-list is set.",
+    )
+>>>>>>> origin
     parser.add_argument("--budget-mode", type=str, default="matched", choices=["matched", "independent"])
     parser.add_argument("--crop-h", type=int, default=64)
     parser.add_argument("--crop-w", type=int, default=64)
@@ -120,6 +144,10 @@ def ns_common_args_from_namespace(args: argparse.Namespace) -> NSCommonArgs:
         seeds=str(args.seeds),
         remove_every_list=str(args.remove_every_list),
         keep_n_real_list=str(args.keep_n_real_list),
+<<<<<<< HEAD
+=======
+        keep_n_real_policy=str(args.keep_n_real_policy),
+>>>>>>> origin
         budget_mode=str(args.budget_mode),
         crop_h=int(args.crop_h),
         crop_w=int(args.crop_w),
@@ -147,6 +175,10 @@ def _build_common_row_fields(common_args: NSCommonArgs) -> dict[str, Any]:
         "boundary_margin": int(common_args.boundary_margin),
         "obstacle_margin": int(common_args.obstacle_margin),
         "budget_mode": str(common_args.budget_mode),
+<<<<<<< HEAD
+=======
+        "keep_n_real_policy": str(common_args.keep_n_real_policy),
+>>>>>>> origin
         "dm_ckpt": str(common_args.dm_ckpt),
         "corrector_ckpt": str(common_args.corrector_ckpt),
         "dm_steps": int(common_args.dm_steps),
@@ -206,18 +238,40 @@ def _get_uniform_kept_frame_indices_ns(total_t: int, n_keep: int) -> np.ndarray:
     return np.asarray(sorted(out), dtype=np.int64)
 
 
+<<<<<<< HEAD
+=======
+def _get_kept_frame_indices_ns(total_t: int, n_keep: int, policy: str) -> np.ndarray:
+    policy = str(policy).strip().lower()
+    if policy == "interior_uniform":
+        return _get_uniform_kept_frame_indices_ns(total_t, n_keep)
+    if policy == "full_range_uniform":
+        return get_uniform_kept_frame_indices(total_t, n_keep)
+    raise ValueError(f"Unknown keep-n-real policy: {policy}")
+
+
+>>>>>>> origin
 def _build_ns_frame_selection_specs(
     *,
     total_t: int,
     remove_every_list: list[int],
     keep_n_real_list: list[int],
+<<<<<<< HEAD
+=======
+    keep_n_real_policy: str,
+>>>>>>> origin
 ) -> list[FrameSelectionSpec]:
     if keep_n_real_list:
         specs: list[FrameSelectionSpec] = []
         for k in keep_n_real_list:
+<<<<<<< HEAD
             kept_idx = _get_uniform_kept_frame_indices_ns(total_t, int(k))
             removed_idx = get_removed_from_kept(total_t, kept_idx)
             label = "generated_only" if int(k) == 0 else f"keep_{int(k)}_uniform_interior"
+=======
+            kept_idx = _get_kept_frame_indices_ns(total_t, int(k), keep_n_real_policy)
+            removed_idx = get_removed_from_kept(total_t, kept_idx)
+            label = "generated_only" if int(k) == 0 else f"keep_{int(k)}_{str(keep_n_real_policy).strip().lower()}"
+>>>>>>> origin
             specs.append(
                 FrameSelectionSpec(
                     mode="keep_n_real",
@@ -242,6 +296,11 @@ def run_ns_experiment(
     backend_args: Any,
     backend_hooks: NSBackendHooks,
 ) -> dict[str, Any]:
+<<<<<<< HEAD
+=======
+    import torch
+
+>>>>>>> origin
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("device:", device)
 
@@ -285,6 +344,10 @@ def run_ns_experiment(
         total_t=int(bundle.T),
         remove_every_list=remove_every_list,
         keep_n_real_list=keep_n_real_list,
+<<<<<<< HEAD
+=======
+        keep_n_real_policy=str(common_args.keep_n_real_policy),
+>>>>>>> origin
     )
 
     feature_names = feature_names_for_equation(
@@ -298,6 +361,10 @@ def run_ns_experiment(
     n_total = 0
     n_ok = 0
     n_failed = 0
+<<<<<<< HEAD
+=======
+    header_written = False
+>>>>>>> origin
 
     for seq_pos, seq_index in enumerate(seq_indices):
         for seed in seeds:
@@ -436,6 +503,7 @@ def run_ns_experiment(
                     base_row["candidate_points"] = int(candidate_counts.get(variant.name, 0))
                     base_row["eval_policy"] = "full_gt_same_source_sequence"
 
+<<<<<<< HEAD
                     if eval_build_error is not None:
                         append_csv_row(
                             common_args.csv_out,
@@ -446,11 +514,36 @@ def run_ns_experiment(
                                 selected_points=0,
                                 n_features=4,
                             ),
+=======
+                    if not header_written:
+                        init_row = build_failed_result_row(
+                            base_row=base_row,
+                            status="init",
+                            error="init_row",
+                            selected_points=0,
+                            n_features=4,
+                        )
+                        append_csv_row(common_args.csv_out, init_row)
+                        header_written = True
+
+                    if eval_build_error is not None:
+                        failed_row = build_failed_result_row(
+                            base_row=base_row,
+                            status="error_build_eval_dataset",
+                            error=eval_build_error,
+                            selected_points=0,
+                            n_features=4,
+                        )
+                        append_csv_row(
+                            common_args.csv_out,
+                            failed_row,
+>>>>>>> origin
                         )
                         n_failed += 1
                         continue
 
                     if variant.name in build_errors:
+<<<<<<< HEAD
                         append_csv_row(
                             common_args.csv_out,
                             build_failed_result_row(
@@ -460,6 +553,18 @@ def run_ns_experiment(
                                 selected_points=0,
                                 n_features=4,
                             ),
+=======
+                        failed_row = build_failed_result_row(
+                            base_row=base_row,
+                            status="error_build_dataset",
+                            error=build_errors[variant.name],
+                            selected_points=0,
+                            n_features=4,
+                        )
+                        append_csv_row(
+                            common_args.csv_out,
+                            failed_row,
+>>>>>>> origin
                         )
                         n_failed += 1
                         continue
@@ -496,6 +601,7 @@ def run_ns_experiment(
                             "r2": float(metrics["r2"]),
                             "r2_clipped": float(metrics["r2_clipped"]),
                             "equation_best": eq_str,
+<<<<<<< HEAD
                             "equation_final": eq_str,
                             "equation_complexity": fit_output.get("equation_complexity", ""),
                             **expected_terms_from_equation(eq_str, n_features=4),
@@ -504,6 +610,10 @@ def run_ns_experiment(
                             "target_mae": float(metrics["mae"]),
                             "target_r2": float(metrics["r2"]),
                             "target_r2_clipped": float(metrics["r2_clipped"]),
+=======
+                            "equation_complexity": fit_output.get("equation_complexity", ""),
+                            **corr_used,
+>>>>>>> origin
                             "error": "",
                         }
                         append_csv_row(common_args.csv_out, row)
@@ -529,6 +639,7 @@ def run_ns_experiment(
                             )
 
                     except Exception as e:
+<<<<<<< HEAD
                         append_csv_row(
                             common_args.csv_out,
                             build_failed_result_row(
@@ -538,6 +649,18 @@ def run_ns_experiment(
                                 selected_points=int(budget_target_points),
                                 n_features=4,
                             ),
+=======
+                        failed_row = build_failed_result_row(
+                            base_row=base_row,
+                            status=str(backend_hooks.error_status),
+                            error=e,
+                            selected_points=int(budget_target_points),
+                            n_features=4,
+                        )
+                        append_csv_row(
+                            common_args.csv_out,
+                            failed_row,
+>>>>>>> origin
                         )
                         n_failed += 1
 

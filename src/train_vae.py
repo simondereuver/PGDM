@@ -239,7 +239,7 @@ def main():
     # -------------------
     # Load / generate data
     # -------------------
-    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, save_every=1)
+    raw_flux, _params_list = load_or_generate_heat_flux(H=H, W=W, T=T, B=B, save_every=128, include_T=True)
 
     assert raw_flux.shape == (B, T, 4, H, W), f"unexpected raw_flux shape: {raw_flux.shape}"
     assert raw_flux.dtype == np.float32, f"expected float32, got {raw_flux.dtype}"

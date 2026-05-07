@@ -9,8 +9,16 @@ import pandas as pd
 
 try:
     from .recovery_utils import evaluate_heat_exact_recovery
+<<<<<<< HEAD
 except Exception:  # pragma: no cover - optional recovery diagnostics dependency path
     evaluate_heat_exact_recovery = None
+=======
+except Exception:
+    try:
+        from src.SR.common_utils.recovery_utils import evaluate_heat_exact_recovery
+    except Exception:
+        evaluate_heat_exact_recovery = None
+>>>>>>> origin
 
 
 HEAT_METRICS = [
@@ -28,8 +36,63 @@ NS_METRICS = [
     "r2_clipped",
     "n_expected_terms_present",
     "all_expected_terms_present",
+<<<<<<< HEAD
 ]
 
+=======
+    "is_affine_in_true_library",
+    "exact_support_recovery",
+    "exact_equation_recovery",
+    "recovered_coef_x0",
+    "recovered_coef_x1",
+    "recovered_coef_x2",
+    "recovered_coef_x3",
+    "recovered_bias",
+    "coef_x0_abs_error",
+    "coef_x1_abs_error",
+    "coef_x2_abs_error",
+    "coef_x3_abs_error",
+    "coef_x3_rel_error",
+    "coef_l1_error",
+    "coef_l2_error",
+    "bias_abs_error",
+    "n_extra_terms",
+    "true_x3_coeff",
+    "effective_x3_coeff",
+    "effective_x3_coeff_abs_error",
+    "effective_x3_coeff_rel_error",
+    "x3_coeff_abs_error",
+    "x3_coeff_rel_error",
+    "true_form_fit_mse",
+    "true_form_fit_mae",
+]
+
+NS_COEFF_METRICS = {
+    "recovered_coef_x0",
+    "recovered_coef_x1",
+    "recovered_coef_x2",
+    "recovered_coef_x3",
+    "recovered_bias",
+    "coef_x0_abs_error",
+    "coef_x1_abs_error",
+    "coef_x2_abs_error",
+    "coef_x3_abs_error",
+    "coef_x3_rel_error",
+    "coef_l1_error",
+    "coef_l2_error",
+    "bias_abs_error",
+    "n_extra_terms",
+    "true_x3_coeff",
+    "effective_x3_coeff",
+    "effective_x3_coeff_abs_error",
+    "effective_x3_coeff_rel_error",
+    "x3_coeff_abs_error",
+    "x3_coeff_rel_error",
+    "true_form_fit_mse",
+    "true_form_fit_mae",
+}
+
+>>>>>>> origin
 DEFAULT_GROUP_COLS = [
     "track",
     "dataset",
@@ -81,6 +144,12 @@ def _normalize_columns(df: pd.DataFrame, source_name: str) -> pd.DataFrame:
     if "equation_target" not in out.columns:
         out["equation_target"] = ""
 
+<<<<<<< HEAD
+=======
+    if "keep_n_real_policy" not in out.columns:
+        out["keep_n_real_policy"] = "interior_uniform"
+
+>>>>>>> origin
     if "split" not in out.columns:
         out["split"] = ""
 
@@ -104,9 +173,57 @@ def _normalize_columns(df: pd.DataFrame, source_name: str) -> pd.DataFrame:
         "r2_clipped",
         "n_expected_terms_present",
         "all_expected_terms_present",
+<<<<<<< HEAD
     }
     out = _to_numeric(out, [c for c in numeric_cols if c in out.columns])
 
+=======
+        "is_affine_in_true_library",
+        "exact_support_recovery",
+        "exact_equation_recovery",
+        "recovered_coef_x0",
+        "recovered_coef_x1",
+        "recovered_coef_x2",
+        "recovered_coef_x3",
+        "recovered_bias",
+        "coef_x0_abs_error",
+        "coef_x1_abs_error",
+        "coef_x2_abs_error",
+        "coef_x3_abs_error",
+        "coef_x3_rel_error",
+        "coef_l1_error",
+        "coef_l2_error",
+        "bias_abs_error",
+        "n_extra_terms",
+        "true_x3_coeff",
+        "effective_x3_coeff",
+        "effective_x3_coeff_abs_error",
+        "effective_x3_coeff_rel_error",
+        "x3_coeff_abs_error",
+        "x3_coeff_rel_error",
+        "true_form_fit_mse",
+        "true_form_fit_mae",
+    }
+    out = _to_numeric(out, [c for c in numeric_cols if c in out.columns])
+    # Repair heat metrics if q_mse/q_mae/q_r2 columns are corrupted or unreliable.
+    if str(out["track"].iloc[0]).strip() == "heat_conduction":
+        for c in ["qx_mse", "qy_mse", "qx_mae", "qy_mae", "qx_r2", "qy_r2", "qx_r2_clipped", "qy_r2_clipped"]:
+            if c in out.columns:
+                out[c] = pd.to_numeric(out[c], errors="coerce")
+
+        if {"qx_mse", "qy_mse"}.issubset(out.columns):
+            out["q_mse"] = 0.5 * (out["qx_mse"] + out["qy_mse"])
+
+        if {"qx_mae", "qy_mae"}.issubset(out.columns):
+            out["q_mae"] = 0.5 * (out["qx_mae"] + out["qy_mae"])
+
+        if {"qx_r2", "qy_r2"}.issubset(out.columns):
+            out["q_r2"] = 0.5 * (out["qx_r2"] + out["qy_r2"])
+
+        if {"qx_r2_clipped", "qy_r2_clipped"}.issubset(out.columns):
+            out["q_r2_clipped"] = 0.5 * (out["qx_r2_clipped"] + out["qy_r2_clipped"])
+            
+>>>>>>> origin
     if (
         evaluate_heat_exact_recovery is not None
         and {"equation_qx_final", "equation_qy_final"}.issubset(out.columns)
@@ -275,9 +392,22 @@ def summarize_metrics(
     grouped = df.groupby(cols, dropna=False)
     out_rows: list[dict[str, object]] = []
     for metric in used_metrics:
+<<<<<<< HEAD
         out_rows.extend(
             _summary_rows_for_group(
                 grouped,
+=======
+        metric_df = df
+        if metric in NS_COEFF_METRICS:
+            if "effective_x3_check_status" in df.columns:
+                metric_df = metric_df[metric_df["effective_x3_check_status"] == "ok"]
+            elif "x3_coeff_check_status" in df.columns:
+                metric_df = metric_df[metric_df["x3_coeff_check_status"] == "ok"]
+        grouped_metric = metric_df.groupby(cols, dropna=False)
+        out_rows.extend(
+            _summary_rows_for_group(
+                grouped_metric,
+>>>>>>> origin
                 group_cols=cols,
                 metric=metric,
                 n_boot=n_boot,
@@ -354,9 +484,25 @@ def paired_deltas(
             if ga.empty or gb.empty:
                 continue
 
+<<<<<<< HEAD
             join_cols = unit_cols + [m for m in metric_cols]
             left = ga[join_cols].rename(columns={m: f"{m}_a" for m in metric_cols})
             right = gb[join_cols].rename(columns={m: f"{m}_b" for m in metric_cols})
+=======
+            status_col = None
+            if "effective_x3_check_status" in g.columns:
+                status_col = "effective_x3_check_status"
+            elif "x3_coeff_check_status" in g.columns:
+                status_col = "x3_coeff_check_status"
+            join_cols = unit_cols + [m for m in metric_cols]
+            if status_col is not None:
+                join_cols.append(status_col)
+            left = ga[join_cols].rename(columns={m: f"{m}_a" for m in metric_cols})
+            right = gb[join_cols].rename(columns={m: f"{m}_b" for m in metric_cols})
+            if status_col is not None:
+                left = left.rename(columns={status_col: "coeff_check_status_a"})
+                right = right.rename(columns={status_col: "coeff_check_status_b"})
+>>>>>>> origin
             paired = pd.merge(left, right, on=unit_cols, how="inner")
             if paired.empty:
                 continue
@@ -382,6 +528,19 @@ def paired_deltas(
                 b_vals = pd.to_numeric(b_vals, errors="coerce").to_numpy(dtype=np.float64)
 
                 mask = np.isfinite(a_vals) & np.isfinite(b_vals)
+<<<<<<< HEAD
+=======
+                if metric in NS_COEFF_METRICS and {
+                    "coeff_check_status_a",
+                    "coeff_check_status_b",
+                }.issubset(paired.columns):
+                    status_mask = (
+                        paired["coeff_check_status_a"].to_numpy() == "ok"
+                    ) & (
+                        paired["coeff_check_status_b"].to_numpy() == "ok"
+                    )
+                    mask = mask & status_mask
+>>>>>>> origin
                 d = a_vals[mask] - b_vals[mask]
                 if d.size == 0:
                     continue
@@ -421,6 +580,7 @@ def paired_deltas(
     return out.sort_values(sort_cols).reset_index(drop=True)
 
 
+<<<<<<< HEAD
 def _fmt_ci(mean: float, lo: float, hi: float) -> str:
     if not np.isfinite(mean):
         return "nan"
@@ -533,6 +693,8 @@ def build_markdown_report(
     return "\n".join(lines) + "\n"
 
 
+=======
+>>>>>>> origin
 def maybe_make_plots(summary_df: pd.DataFrame, out_dir: Path, *, enabled: bool) -> None:
     if not enabled:
         return
@@ -681,12 +843,16 @@ def main() -> None:
     filtered_out = out_dir / "filtered_main_rows.csv"
     summary_out = out_dir / "aggregated_summary.csv"
     deltas_out = out_dir / "paired_deltas.csv"
+<<<<<<< HEAD
     md_out = out_dir / "report.md"
+=======
+>>>>>>> origin
 
     filtered.to_csv(filtered_out, index=False)
     summary_df.to_csv(summary_out, index=False)
     deltas_df.to_csv(deltas_out, index=False)
 
+<<<<<<< HEAD
     report_text = build_markdown_report(
         input_paths=in_paths,
         filtered_df=filtered,
@@ -697,12 +863,17 @@ def main() -> None:
     )
     md_out.write_text(report_text, encoding="utf-8")
 
+=======
+>>>>>>> origin
     maybe_make_plots(summary_df, out_dir, enabled=bool(args.make_plots))
 
     print(f"[done] wrote filtered rows: {filtered_out}")
     print(f"[done] wrote aggregated summary: {summary_out}")
     print(f"[done] wrote paired deltas: {deltas_out}")
+<<<<<<< HEAD
     print(f"[done] wrote markdown report: {md_out}")
+=======
+>>>>>>> origin
 
 
 if __name__ == "__main__":

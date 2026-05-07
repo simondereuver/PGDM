@@ -10,8 +10,7 @@ Expected dataset:
     compute_channel_scales
 
 raw_x:
-- uvp_obs mode:  (B,T,3,H,W) float32
-- uv_faces mode: (B,T,2,Hp,Wp) float32
+- uv_faces_p mode: (B,T,3,Hp,Wp) float32
 
 Key features:
 1) Separate scale estimation ("std"|"p99") from transform ("asinh"|"linear"/"std")
@@ -21,8 +20,7 @@ Key features:
 5) Demo reconstruction reported in transformed AND physical units (inverse transform)
 
 Active-field contract:
-- Default tensor is UVP (u, v, p) on (H,W).
-- Optional mode uses packed MAC face velocities on a shared canvas.
+- Tensor uses packed MAC u-face, v-face, and cell-centered pressure on a shared canvas.
 - Coarse training frames are derived in the loader from solver observations
     using [:, :-1], so raw_x has exactly T frames.
 """
@@ -48,11 +46,10 @@ from src.data.ns_dataloader import (
     NSVAEDataset,
 )
 from src.data.ns_face_packing import (
-    build_face_valid_masks,
     pack_uv_faces_p_valid_mask_from_obstacle_mask,
 )
 
-from src.diffusion.VAE import VAE3D, vae_loss, masked_vae_loss
+from src.diffusion.VAE import VAE3D, masked_vae_loss
 
 
 # Performance knobs
@@ -364,7 +361,6 @@ def main():
     parser.add_argument("--deriv-ch-w-p", type=float, default=2.0)
     parser.add_argument("--run-id", type=str, default="", help="Optional explicit run id for runs/ and checkpoints/")
 
-    parser.add_argument("--field-kind", type=str, default="uv_faces_p", choices=["uvp_obs", "uv_faces", "uv_faces_p"])
     parser.add_argument("--cache-name", type=str, default="ns_uv_faces_p_pad160_varnu_re080_250_u055_090_r075_105_ss1")
     parser.add_argument("--face-pack-pad-to-h", type=int, default=160)
     parser.add_argument("--face-pack-pad-to-w", type=int, default=160)
@@ -413,25 +409,14 @@ def main():
     w_deriv = float(args.w_deriv)
     w_lap = float(args.w_lap)
 
-    FIELD_KIND = str(args.field_kind)
+    FIELD_KIND = "uv_faces_p"
     FACE_PACK_PAD_TO_HW = (int(args.face_pack_pad_to_h), int(args.face_pack_pad_to_w))
     FACE_PACK_PAD_MULTIPLE = int(args.face_pack_pad_multiple) if int(args.face_pack_pad_multiple) > 0 else None
 
     cache_name = str(args.cache_name)
-    if FIELD_KIND == "uvp_obs":
-        CHANNEL_NAMES = ["u", "v", "p"]
-        expected_C = 3
-        data_tag = "uvp"
-    elif FIELD_KIND == "uv_faces":
-        CHANNEL_NAMES = ["u_face", "v_face"]
-        expected_C = 2
-        data_tag = "uv_faces_packed"
-    elif FIELD_KIND == "uv_faces_p":
-        CHANNEL_NAMES = ["u_face", "v_face", "p_center"]
-        expected_C = 3
-        data_tag = "uv_faces_p_packed"
-    else:
-        raise ValueError(f"Unknown FIELD_KIND='{FIELD_KIND}', expected 'uvp_obs' or 'uv_faces' or 'uv_faces_p'")
+    CHANNEL_NAMES = ["u_face", "v_face", "p_center"]
+    expected_C = 3
+    data_tag = "uv_faces_p_packed"
 
     # -------------------
     # Load / generate data
@@ -454,14 +439,7 @@ def main():
         f"unexpected raw_x shape: got {raw_x.shape}, expected (B,T,C,*,*) with B={B}, T={T}, C={expected_C}"
     )
 
-    if FIELD_KIND == "uvp_obs":
-        assert raw_x.shape == (B, T, 3, H, W), f"unexpected uvp raw_x shape: {raw_x.shape}"
-    elif FIELD_KIND == "uv_faces":
-        assert raw_x.shape[2] == 2, f"unexpected uv_faces channel count: {raw_x.shape}"
-    elif FIELD_KIND == "uv_faces_p":
-        assert raw_x.shape[2] == 3, f"unexpected uv_faces_p channel count: {raw_x.shape}"
-    else:
-        raise ValueError(f"Unknown FIELD_KIND: {FIELD_KIND}")
+    assert raw_x.shape[2] == 3, f"unexpected uv_faces_p channel count: {raw_x.shape}"
 
     assert raw_x.dtype == np.float32, f"expected float32, got {raw_x.dtype}"
     stage_print(f"[Stage] Data ready: raw_x shape={raw_x.shape}, dtype={raw_x.dtype}")
@@ -470,27 +448,24 @@ def main():
     # Scaling config (per-channel)
     # -------------------
     stage_print("[Stage] Computing scaling statistics")
-    if FIELD_KIND == "uv_faces_p":
-        scales = compute_channel_scales(raw_x, mode=SCALE_EST_MODE).astype(np.float32)
+    scales = compute_channel_scales(raw_x, mode=SCALE_EST_MODE).astype(np.float32)
 
-        # recompute pressure scale using fluid-only values from the native center patch
-        p_native = raw_x[:, :, 2, :H, :W]   # (B,T,H,W)
-        fluid = (~raw_mask[:, 0].astype(bool))[:, None, :, :]  # (B,1,H,W), broadcast over T
-        p_fluid = p_native[fluid.repeat(T, axis=1)]
+    # Recompute pressure scale using fluid-only values from the native center patch.
+    p_native = raw_x[:, :, 2, :H, :W]   # (B,T,H,W)
+    fluid = (~raw_mask[:, 0].astype(bool))[:, None, :, :]  # (B,1,H,W), broadcast over T
+    p_fluid = p_native[fluid.repeat(T, axis=1)]
 
-        if p_fluid.size == 0:
-            raise ValueError("No fluid pressure values found for pressure scaling")
+    if p_fluid.size == 0:
+        raise ValueError("No fluid pressure values found for pressure scaling")
 
-        if SCALE_EST_MODE == "std":
-            p_scale = float(np.std(p_fluid.astype(np.float64)))
-        elif SCALE_EST_MODE == "p99":
-            p_scale = float(np.percentile(np.abs(p_fluid.astype(np.float64)), 99.0))
-        else:
-            raise ValueError(f"Unknown SCALE_EST_MODE: {SCALE_EST_MODE}")
-
-        scales[2] = max(p_scale, 1e-8)
+    if SCALE_EST_MODE == "std":
+        p_scale = float(np.std(p_fluid.astype(np.float64)))
+    elif SCALE_EST_MODE == "p99":
+        p_scale = float(np.percentile(np.abs(p_fluid.astype(np.float64)), 99.0))
     else:
-        scales = compute_channel_scales(raw_x, mode=SCALE_EST_MODE)
+        raise ValueError(f"Unknown SCALE_EST_MODE: {SCALE_EST_MODE}")
+
+    scales[2] = max(p_scale, 1e-8)
     scaler = FieldScaler(mode=FIELD_TRANSFORM_MODE, scale=scales, eps=1e-12)
 
     # -------------------
@@ -549,10 +524,10 @@ def main():
         raw_x=raw_x,
         scaler=scaler,
         field_kind=FIELD_KIND,
-        raw_mask=raw_mask if FIELD_KIND in {"uv_faces", "uv_faces_p"} else None,
+        raw_mask=raw_mask,
         face_pack_pad_to_hw=FACE_PACK_PAD_TO_HW,
         face_pack_pad_multiple=FACE_PACK_PAD_MULTIPLE,
-        use_valid_mask=(FIELD_KIND in {"uv_faces", "uv_faces_p"}),
+        use_valid_mask=True,
     )
 
     train_ds, train_dl = make_loader_from_indices(base_ds, idx_train, batch_size, num_workers, True, True)
@@ -572,16 +547,12 @@ def main():
         num_downsamples=num_downsamples,
     ).to(device)
     optimizer = torch.optim.AdamW(vae.parameters(), lr=lr)
-    if FIELD_KIND == "uv_faces_p":
-        vae_ch_weights = torch.tensor([1.0, 1.0, 2.0], dtype=torch.float32, device=device)
-        deriv_ch_weights = torch.tensor(
-            [float(args.deriv_ch_w_u), float(args.deriv_ch_w_v), float(args.deriv_ch_w_p)],
-            dtype=torch.float32,
-            device=device,
-        )
-    else:
-        vae_ch_weights = None
-        deriv_ch_weights = None
+    vae_ch_weights = torch.tensor([1.0, 1.0, 2.0], dtype=torch.float32, device=device)
+    deriv_ch_weights = torch.tensor(
+        [float(args.deriv_ch_w_u), float(args.deriv_ch_w_v), float(args.deriv_ch_w_p)],
+        dtype=torch.float32,
+        device=device,
+    )
     use_cuda_amp = (device.type == "cuda")
     grad_scaler = GradScaler("cuda", enabled=use_cuda_amp)
 
@@ -621,26 +592,18 @@ def main():
 
             pbar = tqdm(train_dl, desc=f"Epoch {epoch}", dynamic_ncols=True, mininterval=0.5)
             for batch in pbar:
-                if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                    x0, valid_mask = batch
-                    x0 = x0.to(device, non_blocking=True)
-                    valid_mask = valid_mask.to(device, non_blocking=True)
-                else:
-                    x0 = batch
-                    x0 = x0.to(device, non_blocking=True)
-                    valid_mask = None
+                x0, valid_mask = batch
+                x0 = x0.to(device, non_blocking=True)
+                valid_mask = valid_mask.to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
 
                 if use_cuda_amp:
                     with autocast("cuda", dtype=torch.float16):
                         recon, mu, logvar = vae(x0)
-                        if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                            base_loss, recon_loss, kl = masked_vae_loss(
-                                recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
-                            )
-                        else:
-                            base_loss, recon_loss, kl = vae_loss(recon, x0, mu, logvar, beta=beta)
+                        base_loss, recon_loss, kl = masked_vae_loss(
+                            recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
+                        )
 
                         grad_loss = recon.new_zeros(())
                         lap_loss = recon.new_zeros(())
@@ -657,12 +620,9 @@ def main():
                     grad_scaler.update()
                 else:
                     recon, mu, logvar = vae(x0)
-                    if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                        base_loss, recon_loss, kl = masked_vae_loss(
-                            recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
-                        )
-                    else:
-                        base_loss, recon_loss, kl = vae_loss(recon, x0, mu, logvar, beta=beta)
+                    base_loss, recon_loss, kl = masked_vae_loss(
+                        recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
+                    )
 
                     grad_loss = recon.new_zeros(())
                     lap_loss = recon.new_zeros(())
@@ -707,23 +667,15 @@ def main():
                 val_count = 0
 
                 for batch in val_dl:
-                    if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                        x0, valid_mask = batch
-                        x0 = x0.to(device, non_blocking=True)
-                        valid_mask = valid_mask.to(device, non_blocking=True)
-                    else:
-                        x0 = batch
-                        x0 = x0.to(device, non_blocking=True)
-                        valid_mask = None
+                    x0, valid_mask = batch
+                    x0 = x0.to(device, non_blocking=True)
+                    valid_mask = valid_mask.to(device, non_blocking=True)
                     if use_cuda_amp:
                         with autocast("cuda", dtype=torch.float16):
                             recon, mu, logvar = vae(x0)
-                            if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                                base_loss, recon_loss, kl = masked_vae_loss(
-                                    recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
-                                )
-                            else:
-                                base_loss, recon_loss, kl = vae_loss(recon, x0, mu, logvar, beta=beta)
+                            base_loss, recon_loss, kl = masked_vae_loss(
+                                recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
+                            )
 
                             grad_loss = recon.new_zeros(())
                             lap_loss = recon.new_zeros(())
@@ -737,12 +689,9 @@ def main():
                             loss = base_loss + float(w_deriv) * grad_loss + float(w_lap) * lap_loss
                     else:
                         recon, mu, logvar = vae(x0)
-                        if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                            base_loss, recon_loss, kl = masked_vae_loss(
-                                recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
-                            )
-                        else:
-                            base_loss, recon_loss, kl = vae_loss(recon, x0, mu, logvar, beta=beta)
+                        base_loss, recon_loss, kl = masked_vae_loss(
+                            recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
+                        )
 
                         grad_loss = recon.new_zeros(())
                         lap_loss = recon.new_zeros(())
@@ -790,24 +739,16 @@ def main():
             test_count = 0
 
             for batch in test_dl:
-                if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                    x0, valid_mask = batch
-                    x0 = x0.to(device, non_blocking=True)
-                    valid_mask = valid_mask.to(device, non_blocking=True)
-                else:
-                    x0 = batch
-                    x0 = x0.to(device, non_blocking=True)
-                    valid_mask = None
+                x0, valid_mask = batch
+                x0 = x0.to(device, non_blocking=True)
+                valid_mask = valid_mask.to(device, non_blocking=True)
 
                 if use_cuda_amp:
                     with autocast("cuda", dtype=torch.float16):
                         recon, mu, logvar = vae(x0)
-                        if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                            base_loss, recon_loss, kl = masked_vae_loss(
-                                recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
-                            )
-                        else:
-                            base_loss, recon_loss, kl = vae_loss(recon, x0, mu, logvar, beta=beta)
+                        base_loss, recon_loss, kl = masked_vae_loss(
+                            recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
+                        )
 
                         grad_loss = recon.new_zeros(())
                         lap_loss = recon.new_zeros(())
@@ -821,12 +762,9 @@ def main():
                         loss = base_loss + float(w_deriv) * grad_loss + float(w_lap) * lap_loss
                 else:
                     recon, mu, logvar = vae(x0)
-                    if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                        base_loss, recon_loss, kl = masked_vae_loss(
-                            recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
-                        )
-                    else:
-                        base_loss, recon_loss, kl = vae_loss(recon, x0, mu, logvar, beta=beta)
+                    base_loss, recon_loss, kl = masked_vae_loss(
+                        recon, x0, valid_mask, mu, logvar, beta=beta, ch_weights=vae_ch_weights
+                    )
 
                     grad_loss = recon.new_zeros(())
                     lap_loss = recon.new_zeros(())
@@ -897,14 +835,9 @@ def main():
             logvar_mean_sum = 0.0
 
             for batch in test_dl:
-                if FIELD_KIND in {"uv_faces", "uv_faces_p"}:
-                    x0, valid_mask = batch
-                    x0 = x0.to(device, non_blocking=True)
-                    valid_mask = valid_mask.to(device, non_blocking=True)
-                else:
-                    x0 = batch
-                    x0 = x0.to(device, non_blocking=True)
-                    valid_mask = None
+                x0, valid_mask = batch
+                x0 = x0.to(device, non_blocking=True)
+                valid_mask = valid_mask.to(device, non_blocking=True)
 
                 recon, mu, logvar = vae(x0)
                 mu_mean_sum += float(mu.mean().detach().cpu())
@@ -1043,10 +976,11 @@ def main():
                 "num_downsamples": int(num_downsamples),
                 "w_deriv": float(w_deriv),
                 "w_lap": float(w_lap),
-                "deriv_channel_weights": (
-                    [float(args.deriv_ch_w_u), float(args.deriv_ch_w_v), float(args.deriv_ch_w_p)]
-                    if FIELD_KIND == "uv_faces_p" else None
-                ),
+                "deriv_channel_weights": [
+                    float(args.deriv_ch_w_u),
+                    float(args.deriv_ch_w_v),
+                    float(args.deriv_ch_w_p),
+                ],
                 "run_id": run_id,
                 "cache_name": cache_name,
                 "field_channel_names": CHANNEL_NAMES,
@@ -1056,15 +990,7 @@ def main():
                     if FACE_PACK_PAD_TO_HW is not None else None
                 ),
                 "face_pack_pad_multiple": int(FACE_PACK_PAD_MULTIPLE) if FACE_PACK_PAD_MULTIPLE is not None else None,
-                "grid_contract": (
-                    "UVP observations on the cell grid"
-                    if FIELD_KIND == "uvp_obs"
-                    else (
-                        "Packed MAC face-velocity channels on a shared canvas"
-                        if FIELD_KIND == "uv_faces"
-                        else "Packed MAC u-face, v-face, and cell-centered pressure on a shared canvas"
-                    )
-                ),
+                "grid_contract": "Packed MAC u-face, v-face, and cell-centered pressure on a shared canvas",
             },
             ckpt_path,
         )
@@ -1096,69 +1022,23 @@ def main():
         recon_phys = scaler.inverse_np(recon_trans)
 
         print(f"\n[Demo] idx={demo_idx}")
-        if FIELD_KIND == "uv_faces":
-            demo_mask = build_face_valid_masks(
-                H,
-                W,
-                pad_to_hw=FACE_PACK_PAD_TO_HW,
-                pad_multiple=FACE_PACK_PAD_MULTIPLE,
-                dtype=np.float32,
-            ).astype(bool)
+        obstacle_mask = raw_mask[demo_idx, 0].astype(bool)
+        demo_mask = pack_uv_faces_p_valid_mask_from_obstacle_mask(
+            obstacle_mask,
+            pad_to_hw=FACE_PACK_PAD_TO_HW,
+            pad_multiple=FACE_PACK_PAD_MULTIPLE,
+            dtype=np.float32,
+        ).astype(bool)
 
-            se_trans = (recon_trans - f_trans) ** 2
-            se_phys = (recon_phys - f_phys) ** 2
-
-            valid_count = int(demo_mask.sum()) * int(f_trans.shape[0])
-            if valid_count <= 0:
-                raise ValueError("Face+pressure demo mask has zero valid entries")
-
-            mse_trans = float(se_trans[:, demo_mask].sum() / valid_count)
-            mse_phys = float(se_phys[:, demo_mask].sum() / valid_count)
-
-            print(f"[Demo] packed masked transformed recon MSE: {mse_trans:.6e}")
-            print(f"[Demo] packed masked physical recon MSE:    {mse_phys:.6e}")
-
-            # per-channel demo metrics
-            for ci, cname in enumerate(CHANNEL_NAMES):
-                ch_mask = demo_mask[ci]  # (Hc, Wc)
-                ch_valid_count = int(ch_mask.sum()) * int(f_trans.shape[0])
-                if ch_valid_count <= 0:
-                    print(f"[Demo] {cname:>12s} | no valid entries")
-                    continue
-
-                ch_mse_trans = float(se_trans[:, ci][:, ch_mask].sum() / ch_valid_count)
-                ch_mse_phys = float(se_phys[:, ci][:, ch_mask].sum() / ch_valid_count)
-
-                print(
-                    f"[Demo] {cname:>12s} | "
-                    f"trans MSE: {ch_mse_trans:.6e} | "
-                    f"phys MSE: {ch_mse_phys:.6e}"
-                )
-
-        elif FIELD_KIND == "uv_faces_p":
-            obstacle_mask = raw_mask[demo_idx, 0].astype(bool)
-            demo_mask = pack_uv_faces_p_valid_mask_from_obstacle_mask(
-                obstacle_mask,
-                pad_to_hw=FACE_PACK_PAD_TO_HW,
-                pad_multiple=FACE_PACK_PAD_MULTIPLE,
-                dtype=np.float32,
-            ).astype(bool)
-
-            se_trans = (recon_trans - f_trans) ** 2
-            se_phys = (recon_phys - f_phys) ** 2
-            valid_count = int(demo_mask.sum()) * int(f_trans.shape[0])
-            if valid_count <= 0:
-                raise ValueError("Face+pressure demo mask has zero valid entries")
-            mse_trans = float(se_trans[:, demo_mask].sum() / valid_count)
-            mse_phys = float(se_phys[:, demo_mask].sum() / valid_count)
-            print(f"[Demo] packed masked transformed recon MSE: {mse_trans:.6e}")
-            print(f"[Demo] packed masked physical recon MSE:    {mse_phys:.6e}")
-
-        else:
-            mse_trans = float(np.mean((recon_trans - f_trans) ** 2))
-            mse_phys = float(np.mean((recon_phys - f_phys) ** 2))
-            print(f"[Demo] transformed recon MSE: {mse_trans:.6e}")
-            print(f"[Demo] physical recon MSE:    {mse_phys:.6e}")
+        se_trans = (recon_trans - f_trans) ** 2
+        se_phys = (recon_phys - f_phys) ** 2
+        valid_count = int(demo_mask.sum()) * int(f_trans.shape[0])
+        if valid_count <= 0:
+            raise ValueError("Face+pressure demo mask has zero valid entries")
+        mse_trans = float(se_trans[:, demo_mask].sum() / valid_count)
+        mse_phys = float(se_phys[:, demo_mask].sum() / valid_count)
+        print(f"[Demo] packed masked transformed recon MSE: {mse_trans:.6e}")
+        print(f"[Demo] packed masked physical recon MSE:    {mse_phys:.6e}")
         print(f"[Demo] gt_phys     min/max: {f_phys.min():.3e} {f_phys.max():.3e}")
         print(f"[Demo] recon_phys  min/max: {recon_phys.min():.3e} {recon_phys.max():.3e}")
 

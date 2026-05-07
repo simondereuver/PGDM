@@ -15,11 +15,56 @@ def ensure_parent_dir(path: str) -> None:
 
 
 def append_csv_row(csv_path: str, row: dict[str, Any]) -> None:
+<<<<<<< HEAD
     ensure_parent_dir(csv_path)
     exists = os.path.exists(csv_path)
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(row.keys()))
         if not exists:
+=======
+    """
+    Append one dictionary row to a CSV file while preserving the existing
+    header order. This avoids corrupting rows when different code paths
+    construct dictionaries with different insertion orders.
+    """
+    ensure_parent_dir(csv_path)
+
+    path_exists = os.path.exists(csv_path)
+    file_nonempty = path_exists and os.path.getsize(csv_path) > 0
+
+    row = {str(k): safe_scalar(v) for k, v in row.items()}
+
+    if file_nonempty:
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            existing_header = next(reader, None)
+
+        if existing_header is None:
+            fieldnames = list(row.keys())
+            write_header = True
+        else:
+            fieldnames = list(existing_header)
+            write_header = False
+
+            extra_keys = [k for k in row.keys() if k not in fieldnames]
+            if extra_keys:
+                raise ValueError(
+                    f"Row contains keys not present in existing CSV header for {csv_path}: "
+                    f"{extra_keys}. This would corrupt the CSV. Use a fixed schema or "
+                    f"delete/regenerate the CSV with the full header."
+                )
+    else:
+        fieldnames = list(row.keys())
+        write_header = True
+
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=fieldnames,
+            extrasaction="raise",
+        )
+        if write_header:
+>>>>>>> origin
             writer.writeheader()
         writer.writerow(row)
         f.flush()

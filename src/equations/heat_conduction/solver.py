@@ -306,51 +306,52 @@ def reconstruct_from_flux_faces(
     has_batch = flux_faces.ndim == 5
 
     if not has_batch:
-        flux_faces = flux_faces[None, ...]   # (1, T, 4, Ny, Nx)
-        T0 = T0[None, ...]                   # (1, Ny, Nx)
+        flux_faces = flux_faces[None, ...]
+        T0 = T0[None, ...]
 
     B, T, _, Ny, Nx = flux_faces.shape
 
-    # Normalize source to shape (B, T, Ny, Nx)
-    if source is None:
-        source_bt = None
-    else:
+    # FIX (low-correlation bug): source can be passed as a 2D map (Ny,Nx).
+    # Older code treated that as time-indexed and effectively used source[t, :],
+    # which corrupted T reconstruction. Canonicalize everything to (B,T,Ny,Nx).
+    # Accept common inputs:
+    #   (Ny, Nx)              -> time-constant map for all batch/time
+    #   (T, Ny, Nx)           -> per-time map shared across batch
+    #   (B, Ny, Nx)           -> per-sample time-constant map
+    #   (B, T, Ny, Nx)        -> fully specified
+    if source is not None:
         source = np.asarray(source, dtype=np.float32)
 
         if source.ndim == 2:
-            # (Ny, Nx) -> (1, 1, Ny, Nx) -> broadcast
-            source = source[None, None, ...]
+            source = np.broadcast_to(source[None, None, :, :], (B, T, Ny, Nx))
         elif source.ndim == 3:
             if source.shape == (T, Ny, Nx):
-                # non-batch time-varying
-                source = source[None, ...]   # (1, T, Ny, Nx)
+                source = np.broadcast_to(source[None, :, :, :], (B, T, Ny, Nx))
             elif source.shape == (B, Ny, Nx):
-                # batch constant in time
-                source = source[:, None, ...]  # (B, 1, Ny, Nx)
+                source = np.broadcast_to(source[:, None, :, :], (B, T, Ny, Nx))
             elif source.shape == (1, Ny, Nx):
-                # one source frame
-                source = source[:, None, ...]  # (1, 1, Ny, Nx)
+                source = np.broadcast_to(source[:, None, :, :], (B, T, Ny, Nx))
             else:
-                raise ValueError(f"Unsupported 3D source shape: {source.shape}")
+                raise ValueError(
+                    f"Invalid 3D source shape {source.shape}; expected "
+                    f"(T,Ny,Nx), (B,Ny,Nx), or (1,Ny,Nx) with B={B}, T={T}, Ny={Ny}, Nx={Nx}."
+                )
         elif source.ndim == 4:
-            pass  # assume already (B, T, Ny, Nx) or (B, 1, Ny, Nx)
+            if source.shape == (B, T, Ny, Nx):
+                pass
+            elif source.shape == (1, T, Ny, Nx):
+                source = np.broadcast_to(source, (B, T, Ny, Nx))
+            elif source.shape == (B, 1, Ny, Nx):
+                source = np.broadcast_to(source, (B, T, Ny, Nx))
+            elif source.shape == (1, 1, Ny, Nx):
+                source = np.broadcast_to(source, (B, T, Ny, Nx))
+            else:
+                raise ValueError(
+                    f"Invalid 4D source shape {source.shape}; expected (B,T,Ny,Nx) or broadcastable "
+                    f"singleton variants with B={B}, T={T}, Ny={Ny}, Nx={Nx}."
+                )
         else:
-            raise ValueError(f"Unsupported source ndim={source.ndim}, shape={source.shape}")
-
-        # Broadcast batch
-        if source.shape[0] == 1 and B > 1:
-            source = np.broadcast_to(source, (B, *source.shape[1:]))
-
-        # Broadcast time
-        if source.shape[1] == 1 and T > 1:
-            source = np.broadcast_to(source, (source.shape[0], T, Ny, Nx))
-
-        if source.shape != (B, T, Ny, Nx):
-            raise ValueError(
-                f"Source shape after normalization is {source.shape}, expected {(B, T, Ny, Nx)}"
-            )
-
-        source_bt = source
+            raise ValueError(f"Invalid source ndim={source.ndim}; expected 2, 3, or 4.")
 
     out = np.zeros((B, T, 3, Ny, Nx), dtype=np.float32)
 
