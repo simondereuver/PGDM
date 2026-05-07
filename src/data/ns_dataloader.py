@@ -14,17 +14,12 @@ from torch.utils.data import Dataset, DataLoader
 
 from tqdm import tqdm
 
-# IMPORTANT: this must be importable in worker processes
 from src.equations.navier_stokes.dataset_gen import generate_ns_dataset_chunk
 from src.data.ns_face_packing import (
     resolve_face_canvas_hw,
     pack_uv_faces_and_pressure,
     pack_uv_faces_p_valid_mask_from_obstacle_mask,
 )
-
-# ----------------------------
-# Scaling
-# ----------------------------
 
 class FieldScaler:
     """
@@ -53,10 +48,8 @@ class FieldScaler:
         else:
             denom = (s.reshape(1, -1, 1, 1) + self.eps).astype(np.float32)
             z = x / denom
-
         if self.mode in {"linear", "std"}:
             return z.astype(np.float32)
-        # asinh
         return np.arcsinh(z).astype(np.float32)
 
     def inverse_np(self, y: np.ndarray) -> np.ndarray:
@@ -99,10 +92,8 @@ def compute_channel_scales(raw: np.ndarray, mode: str = "std") -> np.ndarray:
     return out.astype(np.float32)
 
 
-# ----------------------------
-# Conditioning
-# ----------------------------
 
+# Conditioning
 NS_COND_MAP_NAMES = [
     "mask",
     "sdf_signed",
@@ -139,7 +130,7 @@ def _get_range_from_params(
     default: tuple[float, float],
 ) -> tuple[float, float]:
     """
-    Read a [lo, hi] range from params metadata, with safe fallback.
+    Read a [lo, hi] range from params metadata.
     """
     v = params.get(key, None)
     if isinstance(v, (list, tuple)) and len(v) == 2:
@@ -191,14 +182,8 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
         Returns dict with:
             maps: (Cc,H,W) torch, with channels in NS_COND_MAP_NAMES order
             vec:  (D,) torch, with channels in NS_COND_VEC_NAMES order
-
-    Notes:
-        - nu is the physically relevant coefficient multiplying the Laplacian term in the PDE.
-    - This method prefers explicit metadata such as:
-        sampled_nu, sampled_mu, sampled_rho, re_range, u_in_range, radius_range
-      but also falls back safely to mu/rho and default regime ranges.
     """
-    mask_t = torch.from_numpy(mask.astype(np.float32))  # (1,H,W)
+    mask_t = torch.from_numpy(mask.astype(np.float32))
 
     sdf_np = sdf.astype(np.float32)
     H, W = sdf_np.shape[-2], sdf_np.shape[-1]
@@ -207,9 +192,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     ly = float(params.get("ly", 1.0))
     obstacle_kind = str(params.get("obstacle_kind", "circle")).lower()
 
-    # -------------------------------------------------
     # SDF normalization
-    # -------------------------------------------------
     if obstacle_kind == "circle":
         radius = float(params.get("obstacle_radius", 0.09))
         sdf_scale = max(2.0 * radius, 1e-12)
@@ -223,9 +206,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     sdf_abs = torch.from_numpy(np.clip(np.abs(sdf_np) / sdf_scale, 0.0, 1.0))
     near_obstacle = torch.exp(-torch.abs(sdf_signed) / 0.25)
 
-    # -------------------------------------------------
     # Inflow map
-    # -------------------------------------------------
     inflow_type = str(params.get("inflow_type", "poiseuille")).lower()
     u_in_max = float(params.get("u_in_max", 1.0))
 
@@ -242,9 +223,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
 
     inflow_map = prof.repeat(1, W).unsqueeze(0)  # (1,H,W)
 
-    # -------------------------------------------------
     # Relative coordinate maps
-    # -------------------------------------------------
     cx = float(params.get("obstacle_cx", 1.0))
     cy = float(params.get("obstacle_cy", 0.5))
     dx_phys = lx / float(W)
@@ -292,12 +271,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
         dim=0,
     ).float()
 
-    # -------------------------------------------------
     # Conditioning vector
-    # vec in NS_COND_VEC_NAMES order
-    # -------------------------------------------------
-
-    # Fixed-rho setup: use nu = mu / rho as the physically correct x3 coefficient.
     rho = float(
         params.get(
             "sampled_rho",
@@ -327,7 +301,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
         sampled_re = float(u_in_max) * float(l_ref_re) / max(nu, 1e-12)
     sampled_re = float(sampled_re)
 
-    # Stored regime ranges from dataset metadata, with safe fallbacks.
+    # Stored regime ranges from dataset metadata
     u_in_lo, u_in_hi = _get_range_from_params(params, "u_in_range", (0.55, 0.90))
     re_lo, re_hi = _get_range_from_params(params, "re_range", (80.0, 250.0))
 
@@ -337,22 +311,21 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
         r_lo, r_hi = _get_range_from_params(params, "radius_range", (0.075, 0.105))
         obstacle_size_norm = _norm01(radius, r_lo, r_hi)
 
-        # For circle: L_ref = 2r, so nu = U * (2r) / Re
         nu_lo = u_in_lo * (2.0 * r_lo) / max(re_hi, 1e-12)
         nu_hi = u_in_hi * (2.0 * r_hi) / max(re_lo, 1e-12)
 
+    # NOT USED, could be tested for future work on airfoil generalization
     elif obstacle_kind == "airfoil_naca4":
         chord = float(params.get("obstacle_chord", 0.25))
         c_lo, c_hi = _get_range_from_params(params, "chord_range", (0.15, 0.35))
         obstacle_size_norm = _norm01(chord, c_lo, c_hi)
 
-        # For airfoil: L_ref = chord, so nu = U * chord / Re
         nu_lo = u_in_lo * c_lo / max(re_hi, 1e-12)
         nu_hi = u_in_hi * c_hi / max(re_lo, 1e-12)
 
+    # NOT USED, could be tested for future work on more obstacles
     else:
         obstacle_size_norm = 0.5
-        # Fallback broad band for unknown obstacle families.
         nu_lo, nu_hi = _get_range_from_params(params, "nu_range", (5.0e-4, 2.0e-3))
 
     if nu_hi < nu_lo:
@@ -381,6 +354,7 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
     aoa_norm = _norm01(aoa, aoa_lo, aoa_hi)
 
     shape_code = 0.0 if obstacle_kind == "circle" else 1.0 if obstacle_kind == "airfoil_naca4" else 0.5
+    #agian not used, but could be tested for future work on more obstacle types
     if obstacle_kind == "airfoil_naca4":
         thickness = _parse_naca_thickness(params.get("obstacle_naca", "0012"))
     elif obstacle_kind == "circle":
@@ -417,15 +391,11 @@ def build_cond_from_params_ns(params: dict, mask: np.ndarray, sdf: np.ndarray) -
 
 def collate_fn_ns_ldm(batch):
     x0s, conds = zip(*batch)
-    x0_b = torch.stack(x0s, dim=0)  # (B,C,T,H,W)
-    maps_b = torch.stack([c["maps"] for c in conds], dim=0)  # (B,Cc,H,W)
-    vec_b = torch.stack([c["vec"] for c in conds], dim=0)    # (B,D)
+    x0_b = torch.stack(x0s, dim=0)
+    maps_b = torch.stack([c["maps"] for c in conds], dim=0)
+    vec_b = torch.stack([c["vec"] for c in conds], dim=0)
     return x0_b, {"maps": maps_b, "vec": vec_b}
 
-
-# ----------------------------
-# Datasets
-# ----------------------------
 
 class NSVAEDataset(Dataset):
     """
@@ -465,16 +435,16 @@ class NSVAEDataset(Dataset):
         return self.raw_x.shape[0]
 
     def __getitem__(self, idx: int):
-        x = self.raw_x[idx]                     # (T,C,H,W)
-        x_scaled = self.scaler.forward_np(x)    # (T,C,H,W)
-        x0 = torch.from_numpy(x_scaled).permute(1, 0, 2, 3).float()  # (C,T,H,W)
+        x = self.raw_x[idx]
+        x_scaled = self.scaler.forward_np(x)
+        x0 = torch.from_numpy(x_scaled).permute(1, 0, 2, 3).float()
 
         if not self.use_valid_mask:
             return x0
 
         if self.raw_mask is None:
             raise ValueError("raw_mask is required for uv_faces_p valid masking")
-        obstacle_mask = self.raw_mask[idx, 0].astype(bool)  # (H,W)
+        obstacle_mask = self.raw_mask[idx, 0].astype(bool)
         valid_np = pack_uv_faces_p_valid_mask_from_obstacle_mask(
             obstacle_mask,
             pad_to_hw=self.face_pack_pad_to_hw,
@@ -482,7 +452,7 @@ class NSVAEDataset(Dataset):
             dtype=np.float32,
         )
 
-        valid_t = torch.from_numpy(valid_np).unsqueeze(1).float()  # (C,1,H,W)
+        valid_t = torch.from_numpy(valid_np).unsqueeze(1).float()
         return x0, valid_t
 
 
@@ -511,9 +481,9 @@ class NSLDMDataset(Dataset):
         return self.raw_x.shape[0]
 
     def __getitem__(self, idx: int):
-        x = self.raw_x[idx]                     # (T,C,H,W)
-        x_scaled = self.scaler.forward_np(x)    # (T,C,H,W)
-        x0 = torch.from_numpy(x_scaled).permute(1, 0, 2, 3).float()  # (C,T,H,W)
+        x = self.raw_x[idx]
+        x_scaled = self.scaler.forward_np(x)
+        x0 = torch.from_numpy(x_scaled).permute(1, 0, 2, 3).float()
 
         cond = build_cond_from_params_ns(
             self.params_list[idx],
@@ -573,10 +543,7 @@ def ns_ldm_dataloader(
     return ds, dl
 
 
-# ----------------------------
 # Multiprocess generation
-# ----------------------------
-
 @dataclass(frozen=True)
 class _GenJob:
     start: int
@@ -611,8 +578,6 @@ def _resolve_mp_start_method(mp_start_method: str) -> str:
     m = str(mp_start_method or "auto").lower()
     if m != "auto":
         return m
-    # On Linux HPC, forkserver avoids many spawn-import overhead issues
-    # while remaining safer than raw fork for complex runtimes.
     if os.name == "posix":
         return "forkserver"
     return "spawn"
@@ -682,9 +647,9 @@ def _worker_generate_chunk(args):
     if p_obs is None:
         raise RuntimeError("Expected p_obs in uv_faces_p payload, got None")
 
-    u_faces_obs = np.asarray(u_faces_obs, dtype=np.float32)   # (B,T+1,H,W+1)
-    v_faces_obs = np.asarray(v_faces_obs, dtype=np.float32)   # (B,T+1,H+1,W)
-    p_obs = np.asarray(p_obs, dtype=np.float32)               # (B,T+1,H,W)
+    u_faces_obs = np.asarray(u_faces_obs, dtype=np.float32)
+    v_faces_obs = np.asarray(v_faces_obs, dtype=np.float32)
+    p_obs = np.asarray(p_obs, dtype=np.float32)
 
     expected_u_shape = (count, T + 1, H, W + 1)
     expected_v_shape = (count, T + 1, H + 1, W)
@@ -703,12 +668,11 @@ def _worker_generate_chunk(args):
             f"p_obs shape mismatch in worker: expected {expected_p_shape}, got {p_obs.shape}"
         )
 
-    # Keep exactly T learned frames.
-    u_faces_t = u_faces_obs[:, :-1]   # (B,T,H,W+1)
-    v_faces_t = v_faces_obs[:, :-1]   # (B,T,H+1,W)
-    p_obs = p_obs[:, :-1]             # (B,T,H,W)
+    u_faces_t = u_faces_obs[:, :-1]
+    v_faces_t = v_faces_obs[:, :-1]
+    p_obs = p_obs[:, :-1]
 
-    fluid_mask = ~mask[:, 0].astype(bool)   # (B,H,W)
+    fluid_mask = ~mask[:, 0].astype(bool)
     p_centered = p_obs.copy()
     for i in range(count):
         fm = fluid_mask[i]
@@ -933,21 +897,15 @@ def load_or_generate_ns_data(
     face_pack_pad_multiple: int | None = None,
     generation_chunk_size: int = 8,
     seed: int = 0,
-    # multiprocessing knobs
     use_multiprocessing: bool = True,
     mp_workers: Optional[int] = None,
-    mp_start_method: str = "auto",   # auto->forkserver(posix) else spawn
+    mp_start_method: str = "auto",
     mp_future_timeout_s: float = 120.0,
     mp_direct_write: bool = True,
     mp_worker_thread_limit: Optional[int] = 1,
     mp_fallback_to_sequential: bool = True,
     return_pressure: bool = False,
 ):
-    # Cache format (uv_faces_p only):
-    # raw_x.npy (B,T,3,Hp,Wp), raw_mask.npy (B,1,H,W), raw_sdf.npy (B,1,H,W),
-    # p_obs.npy (B,T,H,W), params_list.pkl, meta.json.
-    # Returns raw_x/raw_mask/raw_sdf/params_list, and raw_p when return_pressure=True.
-
     data_dir = os.path.join(data_root, f"{cache_name}_{H}x{W}_T{T}_B{B}")
     os.makedirs(data_dir, exist_ok=True)
 
@@ -1020,11 +978,10 @@ def load_or_generate_ns_data(
     filled = 0
     while filled < B:
         n = min(chunk, B - filled)
-        # IMPORTANT: different seeds per chunk; start index is enough as offset
         jobs.append(_GenJob(start=filled, count=n, seed=seed + filled))
         filled += n
 
-    params_list_all: list[dict] = [None] * B  # will fill in-place
+    params_list_all: list[dict] = [None] * B
 
     def _run_jobs_sequential() -> None:
         filled_local = 0

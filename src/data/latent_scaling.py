@@ -29,10 +29,10 @@ def estimate_latent_norm_stats(
     Estimate normalization stats for the exact latent tensor fed to the UNet.
 
     Args:
-      dl: iterable of batches
-    encode_fn: callable(batch) -> latent tensor
-      device: torch device where latents should reside
-      n_batches: max number of batches to consume from dl
+        dl: iterable of batches
+        encode_fn: callable(batch) -> latent tensor
+        device: torch device where latents should reside
+        n_batches: max number of batches to consume from dl
 
     Returns:
       LatentNormStats(global_mean, global_std, mean_c, std_c, batches_used, latent_shape, std_min, std_p50, std_max)
